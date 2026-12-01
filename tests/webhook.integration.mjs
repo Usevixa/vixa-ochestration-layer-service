@@ -32,6 +32,8 @@ console.log = (...a) => {
   const s = a.map(String).join(" ");
   if (s.startsWith("[MOCK send]")) sent.push(a[2]);
   if (s.startsWith("[MOCK ITEM FLOW]")) sent.push("<item-selection flow sent>");
+  if (s.startsWith("[MOCK DEPOSIT ASSET FLOW]")) sent.push("<deposit asset flow sent>");
+  if (s.startsWith("[MOCK WITHDRAW ASSET FLOW]")) sent.push("<withdraw asset flow sent>");
   if (s.startsWith("[MOCK PIN FLOW]")) sent.push("<PIN flow sent: " + s.split("context:")[1]?.trim() + ">");
   if (s.startsWith("[MOCK FLOW]")) sent.push("<onboarding flow sent>");
 };
@@ -52,6 +54,23 @@ const port = server.address().port;
 const RAW_PHONE = "2348000000001";
 const KEY = "+2348000000001"; // normalizePhone() prefixes with '+'
 
+// "btn:ID" sends a button tap, "nfm:{json}" a Flow completion, else text.
+function message(text) {
+  const base = { from: RAW_PHONE, id: "wamid." + Math.random() };
+  if (text.startsWith("btn:")) {
+    const id = text.slice(4);
+    return { ...base, type: "interactive", interactive: { type: "button_reply", button_reply: { id, title: id } } };
+  }
+  if (text.startsWith("list:")) {
+    const id = text.slice(5);
+    return { ...base, type: "interactive", interactive: { type: "list_reply", list_reply: { id, title: id } } };
+  }
+  if (text.startsWith("nfm:")) {
+    return { ...base, type: "interactive", interactive: { type: "nfm_reply", nfm_reply: { response_json: text.slice(4) } } };
+  }
+  return { ...base, type: "text", text: { body: text } };
+}
+
 function payload(text) {
   return {
     entry: [
@@ -61,12 +80,7 @@ function payload(text) {
             value: {
               metadata: { phone_number_id: "TEST_PNID" },
               messages: [
-                {
-                  from: RAW_PHONE,
-                  id: "wamid." + Math.random(),
-                  type: "text",
-                  text: { body: text },
-                },
+                message(text),
               ],
             },
           },
@@ -141,9 +155,10 @@ const BLANK = {
 const cases = [
   ["THE SCREENSHOT BUG: cancel+switch mid-deposit", "Scratch that I want to swap", { ...BLANK, pendingDeposit: true }, /swap|couldn't open/i],
   ["Swap entry, API down (was silent)", "Swap", { ...BLANK }, /available|couldn't open|swap/i],
-  ["Deposit entry", "I want to deposit", { ...BLANK }, /amount in NGN/i],
-  ["Amount below minimum", "400", { ...BLANK, pendingDeposit: true }, /between ₦500/i],
-  ["'5k' normalises to 5000 (passes min)", "5k", { ...BLANK, pendingDeposit: true }, /^(?!.*between ₦500)/i],
+  // Opens the coin/chain Flow; with the API or flow ID missing it must say so, not go silent.
+  ["Deposit entry", "I want to deposit", { ...BLANK }, /deposit asset flow sent|deposit options|deposits are unavailable/i],
+  ["Small amount goes on (no bot-side limit)", "400", { ...BLANK, pendingDeposit: true }, /^(?!.*between ₦)/i],
+  ["'5k' normalises to 5000", "5k", { ...BLANK, pendingDeposit: true }, /^(?!.*between ₦)/i],
   ["Question mid-flow keeps place", "What does this mean?", { ...BLANK, pendingDeposit: true }, /amount in NGN/i],
   ["Plain cancel", "cancel", { ...BLANK, pendingDeposit: true }, /cancelled/i],
   ["Text at a SELECT step (was a logout)", "hmm ok", { ...BLANK, swap: { step: "SELECT_FROM" } }, /didn't|swap/i],
@@ -152,6 +167,54 @@ const cases = [
   ["Balance, API down", "check my balance", { ...BLANK }, /./],
   ["Receive, API down", "give me my wallet address", { ...BLANK }, /./],
   ["Gibberish at the menu", "asdkjhasd", { ...BLANK }, /./],
+  // Withdraw coin + network Flow. needsConvert is a hint, never a block.
+  ["Withdraw: needsConvert coin still asks the amount",
+    `nfm:${JSON.stringify({ flow_token: `${RAW_PHONE}::WITHDRAW_ASSET`, coin: "SOL", network: "solana" })}`,
+    { ...BLANK, withdraw: { step: "SELECT_COIN", channelId: "c1" } },
+    /amount of \*SOL\* \(Solana \(SPL\)\)/i],
+  ["Withdraw: fallback list row asks the amount",
+    "list:WA|USDT|polygon",
+    { ...BLANK, withdraw: { step: "SELECT_COIN", channelId: "c1" } },
+    /amount of \*USDT\* \(Polygon \(POS\)\)/i],
+  ["Withdraw: amount without a network reopens the picker",
+    "50",
+    { ...BLANK, withdraw: { step: "ENTER_AMOUNT", coin: "USDT", channelId: "c1" } },
+    /withdrawal options|withdraw asset flow sent|choose the coin and network/i],
+  // Quote refresh before the PIN.
+  ["Withdraw: expired quote is refreshed, not sent to PIN",
+    "btn:ACCOUNT_CONFIRM_YES",
+    { ...BLANK, withdraw: { step: "AWAITING_ACCOUNT_CONFIRM", coin: "USDT", network: "solana", channelId: "c1", amount: 50, quoteId: 7, networkId: "b1", accountNumber: "0123456789", accountName: "ADA OBI", bankName: "GTBank", quoteExpiresAt: "2020-01-01T00:00:00Z", quoteFetchedAt: 1 } },
+    /^(?!.*PIN flow sent).*something went wrong with your withdrawal/is],
+  ["Withdraw: valid quote goes to the PIN",
+    "btn:ACCOUNT_CONFIRM_YES",
+    { ...BLANK, withdraw: { step: "AWAITING_ACCOUNT_CONFIRM", coin: "USDT", network: "solana", channelId: "c1", amount: 50, quoteId: 7, networkId: "b1", accountNumber: "0123456789", accountName: "ADA OBI", bankName: "GTBank", quoteExpiresAt: "2099-01-01T00:00:00Z", quoteFetchedAt: 1 } },
+    /PIN flow sent: WITHDRAW_EXECUTE/i],
+  ["Withdraw: refreshed quote accepted goes to the PIN",
+    "btn:REQUOTE_CONFIRM_YES",
+    { ...BLANK, withdraw: { step: "AWAITING_REQUOTE_CONFIRM", coin: "USDT", network: "solana", channelId: "c1", amount: 50, quoteId: 7, networkId: "b1", accountNumber: "0123456789", accountName: "ADA OBI", bankName: "GTBank", quoteExpiresAt: "2099-01-01T00:00:00Z", quoteFetchedAt: Date.now() } },
+    /PIN flow sent: WITHDRAW_EXECUTE/i],
+  // Swap: same expiry handling.
+  ["Swap: expired quote is refreshed, not sent to PIN",
+    "btn:SWAP_CONFIRM_YES",
+    { ...BLANK, swap: { step: "AWAITING_SWAP_CONFIRM", fromCoin: "USDT", toCoin: "SOL", amount: 10, quoteId: 3, quote: { quoteId: 3, toAmount: 0.05, expiresAt: "2020-01-01T00:00:00Z" }, quoteFetchedAt: 1 } },
+    /^(?!.*PIN flow sent).+/s],
+  ["Swap: valid quote goes to the PIN",
+    "btn:SWAP_CONFIRM_YES",
+    { ...BLANK, swap: { step: "AWAITING_SWAP_CONFIRM", fromCoin: "USDT", toCoin: "SOL", amount: 10, quoteId: 3, quote: { quoteId: 3, toAmount: 0.05, expiresAt: "2099-01-01T00:00:00Z" }, quoteFetchedAt: 1 } },
+    /PIN flow sent: SWAP/i],
+  // Send to an external wallet: same expiry handling.
+  ["Send: expired quote is refreshed, not sent to PIN",
+    "btn:SEND_CONFIRM_YES",
+    { ...BLANK, send: { step: "AWAITING_SEND_CONFIRM", type: "EXTERNAL", coin: "USDT", amount: 5, chain: { chain: "solana" }, address: "So1anaAddr3ss1234567890", quoteId: 9, quote: { quoteId: 9, expiresAt: "2020-01-01T00:00:00Z" }, quoteFetchedAt: 1 } },
+    /^(?!.*PIN flow sent).+/s],
+  ["Send: valid quote goes to the PIN",
+    "btn:SEND_CONFIRM_YES",
+    { ...BLANK, send: { step: "AWAITING_SEND_CONFIRM", type: "EXTERNAL", coin: "USDT", amount: 5, chain: { chain: "solana" }, address: "So1anaAddr3ss1234567890", quoteId: 9, quote: { quoteId: 9, expiresAt: "2099-01-01T00:00:00Z" }, quoteFetchedAt: 1 } },
+    /PIN flow sent: SEND/i],
+  ["Withdraw: quote fails, no raw transport error",
+    "50",
+    { ...BLANK, withdraw: { step: "ENTER_AMOUNT", coin: "USDT", network: "solana", channelId: "c1" } },
+    /^(?!.*ECONNREFUSED).*something went wrong with your withdrawal/is],
 ];
 
 let thrown = 0;

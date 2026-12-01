@@ -62,16 +62,15 @@ export function describeFlowState(sessionData) {
     });
   }
 
-  // ── Deposit (NGN → USDT) ───────────────────────────────────────
+  // ── Deposit (NGN → chosen coin) ────────────────────────────────
   if (d.pendingDeposit) {
+    const coin = d.depositCoin || "USDT";
     return state({
       flow: "DEPOSIT",
       step: "ENTER_AMOUNT",
       expecting: "amount",
-      describe:
-        "In the DEPOSIT flow. Waiting for the amount in Nigerian Naira (NGN) the user wants to convert into USDT. Minimum ₦500, maximum ₦30,000,000.",
-      rePrompt:
-        "💰 Please enter the amount in NGN you want to deposit for your USDT wallet:",
+      describe: `In the DEPOSIT flow. Waiting for the amount in Nigerian Naira (NGN) the user wants to convert into ${coin}.`,
+      rePrompt: `💰 Please enter the amount in NGN you want to deposit for your ${coin} wallet:`,
     });
   }
 
@@ -247,9 +246,8 @@ export function describeFlowState(sessionData) {
       },
       ENTER_AMOUNT: {
         expecting: "amount",
-        describe:
-          "In the WITHDRAW flow. Waiting for the amount of USDT the user wants to cash out.",
-        rePrompt: "💰 Please enter the amount of *USDT* you want to withdraw:",
+        describe: `In the WITHDRAW flow. Waiting for the amount of ${d.withdraw.coin || "USDT"} the user wants to cash out.`,
+        rePrompt: `💰 Please enter the amount of *${d.withdraw.coin || "USDT"}* you want to withdraw:`,
       },
       ENTER_ACCOUNT_NUMBER: {
         expecting: "account_number",
@@ -275,6 +273,13 @@ export function describeFlowState(sessionData) {
         describe:
           "In the WITHDRAW flow. A quote has been shown and we are waiting for the user to accept or reject it.",
         rePrompt: "Please tap *Yes* or *No* above to continue.",
+      },
+      AWAITING_REQUOTE_CONFIRM: {
+        expecting: "confirmation",
+        committed: true,
+        describe:
+          "In the WITHDRAW flow. The earlier quote expired; an updated quote has been shown and we are waiting for the user to accept it before the PIN.",
+        rePrompt: "Please tap *Yes, Withdraw* or *Cancel* on the updated quote above.",
       },
       AWAITING_ACCOUNT_CONFIRM: {
         expecting: "confirmation",

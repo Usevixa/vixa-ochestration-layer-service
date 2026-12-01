@@ -14,8 +14,15 @@ import {
   isSessionTokenValid,
   runWithUserContext,
 } from "../services/auth.service.js";
-import { fetchAuthMe } from "../services/user.service.js";
-import { depositCrypto } from "../services/deposit.service.js";
+import {
+  fetchAuthMe,
+  displayName,
+  withName,
+} from "../services/user.service.js";
+import {
+  depositCrypto,
+  getDepositAssets,
+} from "../services/deposit.service.js";
 import { randomUUID } from "node:crypto";
 import { fetchWalletBalances } from "../services/wallet.service.js";
 import { fetchReceiveWallets } from "../services/recieve.service.js";
@@ -41,7 +48,15 @@ import {
   executeWithdrawal,
   fetchSupportedCountries,
   fetchPaymentChannels,
+  getWithdrawalAssets,
 } from "../services/withdrawal.service.js";
+import { formatCryptoAmount } from "../utils/withdrawalAssets.js";
+import {
+  buildWithdrawalQuoteText,
+  isQuoteExpiredError,
+  isWithdrawalQuoteStale,
+} from "../utils/withdrawalQuote.js";
+import { isQuoteStale, QUOTE_REFRESHED_PREFIX } from "../utils/quoteExpiry.js";
 import { confirmPayment } from "../services/confirmPayment.service.js";
 import {
   fetchSendQuote,
@@ -67,7 +82,8 @@ import {
 } from "../utils/whatsappMedia.js";
 import { transcribeAudio } from "../services/transcription.service.js";
 import { normalizeSpokenText } from "../utils/spokenNumbers.js";
-
+import { chainLabel } from "../utils/chainNames.js";
+import { formatBalanceLines } from "../utils/balanceText.js";
 const router = express.Router();
 
 // Environment configuration (Replace with environment variables in production)
@@ -88,6 +104,8 @@ const BVN_FLOW_ID = process.env.BVN_FLOW_ID;
 const BANK_SELECTION_FLOW_ID = process.env.BANK_SELECTION_FLOW_ID;
 const COUNTRY_SELECTION_FLOW_ID = process.env.COUNTRY_SELECTION_FLOW_ID;
 const ITEM_SELECTION_FLOW_ID = process.env.ITEM_SELECTION_FLOW_ID;
+const DEPOSIT_ASSET_FLOW_ID = process.env.DEPOSIT_ASSET_FLOW_ID;
+const WITHDRAW_ASSET_FLOW_ID = process.env.WITHDRAW_ASSET_FLOW_ID;
 const KYC_FLOW_ID = process.env.KYC_FLOW_ID;
 
 function formatDobToISO(dob) {
@@ -495,8 +513,15 @@ router.post("/callback", async (req, res) => {
 
             // Store phone_number_id in session for later replies
             let session = await getSession(from);
+            // Read before overwriting — the KYC reminder below needs to know
+            // how long the user was away.
+            const previousSeenAt = session.data?.lastSeenAt || null;
             await updateSession(from, {
-              data: { ...(session.data || {}), phone_number_id },
+              data: {
+                ...(session.data || {}),
+                phone_number_id,
+                lastSeenAt: Date.now(),
+              },
             });
 
             restoreCachedToken(session.data);
@@ -705,6 +730,20 @@ router.post("/callback", async (req, res) => {
               }
             }
 
+            // A returning user whose session is still alive (or was silently
+            // refreshed) never passes through PIN login, so the onboarding
+            // stage check there never runs for them. Remind them here — but
+            // don't block: their message is still handled below.
+            if (
+              !isFlowReply &&
+              session.data?.authenticated &&
+              !session.data?.awaitingPin &&
+              previousSeenAt &&
+              Date.now() - previousSeenAt > KYC_REMINDER_AWAY_MS
+            ) {
+              await sendKycReminderIfIncomplete(from, phone_number_id);
+            }
+
             // --- FIX: Detect and process Flow Submission (nfm_reply) ---
             if (
               msg.type === "interactive" &&
@@ -727,6 +766,18 @@ router.post("/callback", async (req, res) => {
               const actionId = msg.interactive.list_reply.id;
 
               console.log("Menu selection:", actionId);
+
+              // Withdraw coin + network picked from the fallback list.
+              if (actionId.startsWith("WA|")) {
+                const [, coin, network] = actionId.split("|");
+                await handleWithdrawAssetSelection({
+                  phone: from,
+                  phone_number_id,
+                  coin,
+                  network,
+                });
+                return;
+              }
 
               // SWAP FROM pagination
               if (actionId.startsWith("SWAP_FROM_PAGE_")) {
@@ -851,62 +902,7 @@ router.post("/callback", async (req, res) => {
                 //   return;
                 // }
 
-                const quote = await fetchSwapQuote({
-                  fromCoin: session.data.swap.fromCoin,
-                  toCoin,
-                  fromAmount: amount,
-                });
-
-                console.log(quote, "qouteres");
-
-                if (!quote.success) {
-                  const rawError = quote.error?.message || "Unknown server error";
-                  const friendlyMessage = await humanizeError(
-                    rawError,
-                    "get a swap quote",
-                  );
-                  await sendWhatsApp(from, friendlyMessage, phone_number_id);
-                  return;
-                }
-
-                // await sendWhatsApp(
-                //   from,
-                //   `🔄 *Swap Quote*\n\nFrom: ${amount} ${session.data.swap.fromCoin}\nTo: ${quote.data.data.toAmount} ${toCoin}\nFee: ${quote.data.data.fee}`,
-                //   phone_number_id,
-                // );
-
-                await updateSession(from, {
-                  data: {
-                    ...session.data,
-                    swap: {
-                      ...session.data.swap,
-                      step: "AWAITING_SWAP_CONFIRM",
-                      toCoin,
-                      quote: quote.data.data,
-                      quoteId: quote.data.data?.quoteId ?? null,
-                    },
-                  },
-                });
-
-                await sendWhatsApp(
-                  from,
-                  {
-                    type: "interactive",
-                    interactive: {
-                      type: "button",
-                      body: {
-                        text: buildSwapQuoteText(quote.data.data, { amount, fromCoin: session.data.swap.fromCoin, toCoin }),
-                      },
-                      action: {
-                        buttons: [
-                          { type: "reply", reply: { id: "SWAP_CONFIRM_YES", title: "Yes, Swap" } },
-                          { type: "reply", reply: { id: "SWAP_CANCEL", title: "Cancel" } },
-                        ],
-                      },
-                    },
-                  },
-                  phone_number_id,
-                );
+                await requestSwapQuote(from, phone_number_id, toCoin);
                 return;
               }
 
@@ -1013,7 +1009,7 @@ router.post("/callback", async (req, res) => {
                   },
                 });
 
-                await sendWithdrawTypeMenu(from, phone_number_id);
+                await startWithdrawAssetSelection(from, phone_number_id);
                 return;
               }
 
@@ -1438,26 +1434,9 @@ router.post("/callback", async (req, res) => {
 
                 case "DEPOSIT_CRYPTO": {
                   try {
-                    // 1. Get session (we need phone + pin)
-                    const session = await getSession(from);
-                    await updateSession(from, {
-                      data: {
-                        ...(session.data || {}),
-                        phone_number_id,
-                        pendingDeposit: true, // flag to indicate user is about to enter amount
-                        depositCoin: "USDT", // default for now, can be dynamic
-                        depositChain: "SOL", // default for now
-                        depositCurrency: "NGN", // default for now
-                      },
-                    });
-
-                    await sendWhatsApp(
-                      from,
-                      `💰 Please enter the amount in NGN you want to deposit for your ${
-                        session.data?.depositCoin || "USDT"
-                      } wallet:`,
-                      phone_number_id,
-                    );
+                    // Coin + chain are picked in the deposit asset Flow;
+                    // the amount prompt follows its completion.
+                    await startDeposit(from, phone_number_id);
                   } catch (err) {
                     console.error("DEPOSIT_CRYPTO init error:", err);
                     await sendWhatsApp(
@@ -1585,15 +1564,13 @@ router.post("/callback", async (req, res) => {
                       year: "numeric",
                     });
 
-                    let balanceText = `Hi ${me.firstName} 👋\n\n💼 *Your Wallet Balances*\n\n`;
+                    let balanceText = `Hi${withName(me)} 👋\n\n💼 *Your Wallet Balances*\n\n`;
 
-                    if (!balances || balances.length === 0) {
-                      balanceText += "You currently have no wallet balances.\n";
-                    } else {
-                      for (const bal of balances) {
-                        balanceText += `• ${bal.coin}: ${bal.balance}\n`;
-                      }
-                    }
+                    // Per network, so it matches what can be withdrawn where.
+                    const lines = formatBalanceLines(balances);
+                    balanceText += lines
+                      ? `${lines}\n`
+                      : "You currently have no wallet balances.\n";
 
                     balanceText += `\n📅 Last updated: ${formattedDate}`;
 
@@ -1809,7 +1786,7 @@ router.post("/callback", async (req, res) => {
                     },
                   },
                 });
-                await sendWithdrawTypeMenu(from, phone_number_id);
+                await startWithdrawAssetSelection(from, phone_number_id);
                 return;
               }
 
@@ -1865,6 +1842,13 @@ router.post("/callback", async (req, res) => {
                   await sendMainMenu(from, phone_number_id);
                   return;
                 }
+                // Expired (or nearly): show a fresh quote instead of a PIN
+                // that would only fail.
+                const sd = session.data.send;
+                if (isQuoteStale(sd.quote?.expiresAt, sd.quoteFetchedAt)) {
+                  await requestSendQuote(from, phone_number_id, { refresh: true });
+                  return;
+                }
                 await updateSession(from, {
                   data: {
                     ...session.data,
@@ -1892,6 +1876,15 @@ router.post("/callback", async (req, res) => {
                     phone_number_id,
                   );
                   await sendMainMenu(from, phone_number_id);
+                  return;
+                }
+                // Expired (or nearly): show a fresh quote instead of a PIN
+                // that would only fail.
+                const s = session.data.swap;
+                if (isQuoteStale(s.quote?.expiresAt, s.quoteFetchedAt)) {
+                  await requestSwapQuote(from, phone_number_id, s.toCoin, {
+                    refresh: true,
+                  });
                   return;
                 }
                 await updateSession(from, {
@@ -2004,21 +1997,28 @@ router.post("/callback", async (req, res) => {
                 return;
               }
 
-              if (actionId === "ACCOUNT_CONFIRM_YES") {
+              // Bank details confirmed (ACCOUNT_CONFIRM_YES) or a refreshed
+              // quote accepted (REQUOTE_CONFIRM_YES). Quotes expire while the
+              // user picks a bank and types the account, so refresh an
+              // expired one here instead of letting execute fail.
+              if (
+                actionId === "ACCOUNT_CONFIRM_YES" ||
+                actionId === "REQUOTE_CONFIRM_YES"
+              ) {
+                const w = session.data.withdraw || {};
+                if (isWithdrawalQuoteStale(w)) {
+                  await requestWithdrawalQuote(from, phone_number_id, w.amount, {
+                    refresh: true,
+                  });
+                  return;
+                }
+
                 await updateSession(from, {
                   data: {
                     ...session.data,
-                    withdraw: {
-                      ...session.data.withdraw,
-                      step: "ENTER_EXECUTE_PIN",
-                    },
+                    withdraw: { ...w, step: "ENTER_EXECUTE_PIN" },
                   },
                 });
-                // await sendWhatsApp(
-                //   from,
-                //   "🔐 Enter your *4-digit PIN* to execute this withdrawal:",
-                //   phone_number_id,
-                // );
                 await triggerPinFlow(from, phone_number_id, "WITHDRAW_EXECUTE");
                 return;
               }
@@ -2428,17 +2428,6 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
 
-                const MIN_DEPOSIT_NGN = 500;
-                const MAX_DEPOSIT_NGN = 30_000_000;
-                if (amountNgn < MIN_DEPOSIT_NGN || amountNgn > MAX_DEPOSIT_NGN) {
-                  await sendWhatsApp(
-                    from,
-                    `⚠️ Deposit must be between ₦${MIN_DEPOSIT_NGN.toLocaleString()} and ₦${MAX_DEPOSIT_NGN.toLocaleString()}. Please enter a new amount.`,
-                    phone_number_id,
-                  );
-                  return;
-                }
-
                 const rateRes = await convertRate({
                   fromCurrency: session.data.depositCurrency || "NGN",
                   toCurrency: session.data.depositCoin || "USDT",
@@ -2634,69 +2623,15 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
 
-                // External: quote first, then confirm, then PIN.
-                const { coin, amount, chain } = session.data.send;
-                const quoteRes = await fetchSendQuote({
-                  coin,
-                  chain: chain?.chain,
-                  amount,
-                  externalAddress: address,
-                });
-
-                if (!quoteRes.success || !quoteRes.data?.data?.quoteId) {
-                  const rawError =
-                    quoteRes.error?.message || "Unknown server error";
-                  const friendly = await humanizeError(
-                    rawError,
-                    "get a send quote",
-                  );
-                  await sendWhatsApp(from, friendly, phone_number_id);
-                  await updateSession(from, {
-                    data: { ...session.data, send: null },
-                  });
-                  await sendMainMenu(from, phone_number_id);
-                  return;
-                }
-
-                const q = quoteRes.data.data;
+                // External: quote first, then confirm, then PIN. The address
+                // is saved first so a refreshed quote can reuse it.
                 await updateSession(from, {
                   data: {
                     ...session.data,
-                    send: {
-                      ...session.data.send,
-                      address,
-                      quote: q,
-                      quoteId: q.quoteId,
-                      // Made once per quote so a retried execute is the same send.
-                      idempotencyKey: `SEND-${randomUUID()}`,
-                      step: "AWAITING_SEND_CONFIRM",
-                    },
+                    send: { ...session.data.send, address },
                   },
                 });
-
-                await sendWhatsApp(
-                  from,
-                  {
-                    type: "interactive",
-                    interactive: {
-                      type: "button",
-                      body: { text: buildSendQuoteText(q, address) },
-                      action: {
-                        buttons: [
-                          {
-                            type: "reply",
-                            reply: { id: "SEND_CONFIRM_YES", title: "Yes, Send" },
-                          },
-                          {
-                            type: "reply",
-                            reply: { id: "SEND_CANCEL", title: "Cancel" },
-                          },
-                        ],
-                      },
-                    },
-                  },
-                  phone_number_id,
-                );
+                await requestSendQuote(from, phone_number_id);
                 return;
               }
 
@@ -2979,73 +2914,14 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
 
-                const { coin, channelId } = session.data.withdraw;
-
-                const quoteRes = await fetchWithdrawalQuote({
-                  coin,
-                  amount,
-                  channelId,
-                });
-
-                if (!quoteRes.success) {
-                  const rawError =
-                    quoteRes.error?.message || "Unknown server error";
-                  const friendly = await humanizeError(
-                    rawError,
-                    "get a withdrawal quote",
-                  );
-                  await sendWhatsApp(from, friendly, phone_number_id);
-                  await updateSession(from, {
-                    data: { ...session.data, withdraw: null },
-                  });
-                  await sendMainMenu(from, phone_number_id);
+                // Quote and execute need the network (chain). Older entry
+                // points picked only the coin, so send those back to the picker.
+                if (!session.data.withdraw?.network) {
+                  await startWithdrawAssetSelection(from, phone_number_id);
                   return;
                 }
 
-                const q = quoteRes.data;
-                const msgText = buildWithdrawalQuoteText(q);
-
-                await updateSession(from, {
-                  data: {
-                    ...session.data,
-                    withdraw: {
-                      ...session.data.withdraw,
-                      amount,
-                      // Execute needs both. The key is made once per quote so a
-                      // retried or double-tapped execute is the same withdrawal.
-                      quoteId: q.quoteId ?? null,
-                      idempotencyKey: `WITHDRAW-${randomUUID()}`,
-                      step: "AWAITING_QUOTE_CONFIRM",
-                    },
-                  },
-                });
-
-                await sendWhatsApp(
-                  from,
-                  {
-                    type: "interactive",
-                    interactive: {
-                      type: "button",
-                      body: { text: msgText },
-                      action: {
-                        buttons: [
-                          {
-                            type: "reply",
-                            reply: {
-                              id: "QUOTE_CONFIRM_YES",
-                              title: "Yes, Proceed",
-                            },
-                          },
-                          {
-                            type: "reply",
-                            reply: { id: "WITHDRAW_CANCEL", title: "Cancel" },
-                          },
-                        ],
-                      },
-                    },
-                  },
-                  phone_number_id,
-                );
+                await requestWithdrawalQuote(from, phone_number_id, amount);
                 return;
               }
 
@@ -3529,6 +3405,8 @@ async function processFlowCompletion(phone, phone_number_id, form) {
       console.error("BVN verification error:", err?.message);
     }
 
+    if (bvnOk) await setOnboardingStage(phone, "BvnVerified");
+
     // Pass or fail, the user continues. On fail, the backend reminds again.
     await sendWhatsApp(
       phone,
@@ -3623,7 +3501,27 @@ async function processFlowCompletion(phone, phone_number_id, form) {
       },
     });
 
-    await sendWithdrawTypeMenu(phone, phone_number_id);
+    await startWithdrawAssetSelection(phone, phone_number_id);
+    return;
+  }
+
+  if (flowToken.includes("::WITHDRAW_ASSET")) {
+    await handleWithdrawAssetSelection({
+      phone,
+      phone_number_id,
+      coin: form.coin,
+      network: form.network,
+    });
+    return;
+  }
+
+  if (flowToken.includes("::DEPOSIT_ASSET")) {
+    await handleDepositAssetSelection({
+      phone,
+      phone_number_id,
+      coin: form.coin,
+      chain: form.chain,
+    });
     return;
   }
 
@@ -3757,6 +3655,71 @@ async function processFlowCompletion(phone, phone_number_id, form) {
       phone_number_id,
     );
   }
+}
+
+// How long a signed-in user must be gone before their next message counts as
+// "coming back" and gets a KYC reminder.
+const KYC_REMINDER_AWAY_MS = 30 * 60 * 1000;
+
+/** Keep the stage from login current as the user progresses in this session. */
+async function setOnboardingStage(phone, onboardingStage, isFullyOnboarded) {
+  const s = await getSession(phone);
+  await updateSession(phone, {
+    data: {
+      ...s.data,
+      onboardingStage,
+      ...(isFullyOnboarded !== undefined ? { isFullyOnboarded } : {}),
+    },
+  });
+}
+
+/**
+ * Same stage routing as PIN login, for users who skipped login because their
+ * session was still alive. Only stages the user can act on get a reminder.
+ * Returns true if a form was sent.
+ */
+async function sendKycReminderIfIncomplete(phone, phone_number_id) {
+  const session = await getSession(phone);
+  let { onboardingStage, isFullyOnboarded, firstName } = session.data || {};
+
+  // The stage was captured at login and goes stale if the backend approved
+  // something since. Prefer a live value when /auth/me carries one.
+  try {
+    const me = await fetchAuthMe();
+    const live = me?.onboardingStage ?? me?.data?.onboardingStage;
+    const liveFull = me?.isFullyOnboarded ?? me?.data?.isFullyOnboarded;
+    if (live) onboardingStage = live;
+    if (liveFull !== undefined && liveFull !== null) isFullyOnboarded = liveFull;
+    firstName = me?.firstName || me?.data?.firstName || firstName;
+    if (live) await setOnboardingStage(phone, onboardingStage, isFullyOnboarded);
+  } catch (err) {
+    console.error("KYC reminder: fetchAuthMe failed:", err?.message);
+  }
+
+  console.log("KYC reminder check for", phone, "stage:", onboardingStage);
+  if (isFullyOnboarded) return false;
+
+  const name = withName({ firstName }); // never " undefined"
+
+  if (onboardingStage === "BasicInfoCompleted") {
+    await sendWhatsApp(
+      phone,
+      `👋 Welcome back${name}!\n\nYour identity verification (KYC) isn't done yet. Complete it to unlock deposits, withdrawals, transfers and swaps 👇`,
+      phone_number_id,
+    );
+    return triggerKYCFlow(phone, phone_number_id);
+  }
+
+  if (onboardingStage === "NinVerified") {
+    await sendWhatsApp(
+      phone,
+      `👋 Welcome back${name}!\n\nYour NIN is verified. Please confirm your BVN to finish your verification 👇`,
+      phone_number_id,
+    );
+    return triggerBVNFlow(phone, phone_number_id);
+  }
+
+  return false;
 }
 
 /**
@@ -3938,6 +3901,7 @@ async function handleKycSubmission(phone, phone_number_id, form) {
   // re-send the form (resubmitting mid-review would collide). The backend
   // sends the BVN reminder once the NIN clears.
   if (ninStatus === "1" || ninStatus === "6") {
+    await setOnboardingStage(phone, "NinSubmitted");
     await sendWhatsApp(
       phone,
       "⏳ Your NIN is under review. Once it's approved, we'll send you a message here to confirm your BVN and finish your verification.",
@@ -3975,6 +3939,7 @@ async function handleKycSubmission(phone, phone_number_id, form) {
   if (!bvnOk) {
     // NIN passed, BVN didn't. Don't block the user — the backend follows up
     // with a reminder whose CTA (payload VERIFY_BVN) opens the BVN-only flow.
+    await setOnboardingStage(phone, "NinVerified");
     await sendWhatsApp(
       phone,
       "✅ Your NIN has been verified.\n\n⏳ We're still confirming your BVN. If we need anything else from you, we'll message you here with a button to complete it.\n\nYou can carry on using VIXA in the meantime 👇",
@@ -3988,12 +3953,16 @@ async function handleKycSubmission(phone, phone_number_id, form) {
   const fresh = await getSession(phone);
   await updateSession(phone, {
     step: "COMPLETED",
-    data: { ...fresh.data, firstName: me.firstName },
+    data: {
+      ...fresh.data,
+      firstName: me.firstName,
+      onboardingStage: "BvnVerified",
+    },
   });
 
   await sendWhatsApp(
     phone,
-    `✅ *You're verified, ${me.firstName}!*\n\n` +
+    `✅ *You're verified${withName(me) ? "," + withName(me) : ""}!*\n\n` +
       `I'm VIXA, your AI-powered wallet assistant. I'll help you send, receive, convert and manage money — NGN and crypto (USDT, BTC, ETH) — right here on WhatsApp.\n\n` +
       `For your security, please make sure your WhatsApp is locked 🔒\n\n` +
       `Let's get started 🚀`,
@@ -4038,6 +4007,12 @@ router.post("/flow/callback", async (req, res) => {
           screen: "SELECT_COUNTRY",
           data: { countries: data.countries || [] },
         };
+      } else if (screen === "WITHDRAW_SELECT_COIN") {
+        // Withdraw asset Flow: the user picked a coin, show its networks.
+        responsePayload = await buildWithdrawNetworkScreen(data?.coin, flow_token);
+      } else if (screen === "SELECT_COIN") {
+        // Deposit asset Flow: the user picked a coin, load its chains.
+        responsePayload = await buildDepositChainScreen(data?.coin, flow_token);
       } else if (screen === "SELECT_ITEM") {
         responsePayload = {
           screen: "SELECT_ITEM",
@@ -4123,8 +4098,15 @@ async function handlePinFlowSubmission({
 
         // loginResult now has { token, isFullyOnboarded, onboardingStage }
         const { isFullyOnboarded, onboardingStage } = loginResult;
-        const me = await fetchAuthMe();
-        if (!me) throw new Error("ME_NOT_FOUND");
+
+        // The PIN is already accepted at this point. /auth/me is only used for
+        // the greeting name, so a failure here must not be reported as
+        // "Incorrect PIN" (which is what the catch below says).
+        const me = await fetchAuthMe().catch((err) => {
+          console.error("Login: fetchAuthMe failed:", err?.message);
+          return null;
+        });
+        const greetName = withName(me) || withName(loginResult.user);
 
         // Re-read session so we get the tokenExpiresAt that loginUser() just wrote
         const freshSession = await getSession(phone);
@@ -4150,7 +4132,7 @@ async function handlePinFlowSubmission({
           if (onboardingStage === "BasicInfoCompleted") {
             await sendWhatsApp(
               phone,
-              `👋 Welcome back ${me.firstName}!\n\nYour identity verification (KYC) isn't done yet. Complete it to unlock deposits, withdrawals, transfers and swaps 👇`,
+              `👋 Welcome back${greetName}!\n\nYour identity verification (KYC) isn't done yet. Complete it to unlock deposits, withdrawals, transfers and swaps 👇`,
               phone_number_id,
             );
             await triggerKYCFlow(phone, phone_number_id);
@@ -4161,7 +4143,7 @@ async function handlePinFlowSubmission({
           if (onboardingStage === "NinSubmitted") {
             await sendWhatsApp(
               phone,
-              `👋 Welcome back ${me.firstName}!\n\n⏳ Your NIN is still under review. Once it's approved, we'll send you a message here to confirm your BVN.`,
+              `👋 Welcome back${greetName}!\n\n⏳ Your NIN is still under review. Once it's approved, we'll send you a message here to confirm your BVN.`,
               phone_number_id,
             );
             await sendMainMenu(phone, phone_number_id);
@@ -4172,7 +4154,7 @@ async function handlePinFlowSubmission({
           if (onboardingStage === "NinVerified") {
             await sendWhatsApp(
               phone,
-              `👋 Welcome back ${me.firstName}!\n\nYour NIN is verified. Please confirm your BVN to finish your verification 👇`,
+              `👋 Welcome back${greetName}!\n\nYour NIN is verified. Please confirm your BVN to finish your verification 👇`,
               phone_number_id,
             );
             await triggerBVNFlow(phone, phone_number_id);
@@ -4182,7 +4164,7 @@ async function handlePinFlowSubmission({
           if (onboardingStage === "BvnVerified") {
             await sendWhatsApp(
               phone,
-              `👋 Welcome back ${me.firstName}!\n\nYour BVN has been verified. Your wallet is currently being set up — this usually takes just a moment.\n\nYou can go ahead and explore VIXA in the meantime 👇`,
+              `👋 Welcome back${greetName}!\n\nYour BVN has been verified. Your wallet is currently being set up — this usually takes just a moment.\n\nYou can go ahead and explore VIXA in the meantime 👇`,
               phone_number_id,
             );
             await sendMainMenu(phone, phone_number_id);
@@ -4192,7 +4174,7 @@ async function handlePinFlowSubmission({
 
         await sendWhatsApp(
           phone,
-          `Welcome back ${me.firstName} 👋`,
+          `Welcome back${greetName} 👋`,
           phone_number_id,
         );
 
@@ -4265,6 +4247,7 @@ async function handlePinFlowSubmission({
         amountLocal: session.data.depositAmount,
         channelId: "9ae16e52-d562-4d8c-85ec-252ad247d0af",
         coin: session.data.depositCoin,
+        chain: session.data.depositChain,
         correlationId: `CORR-${Date.now()}`,
         idempotencyKey: `IDEMPOTENCY-${Date.now()}`,
         pin,
@@ -4381,6 +4364,12 @@ async function handlePinFlowSubmission({
       });
 
       if (!swapResult.success) {
+        // Quote expired between confirm and PIN: keep the coins and amount,
+        // get a fresh quote and let the user confirm it.
+        if (isQuoteExpiredError(swapResult.error)) {
+          await requestSwapQuote(phone, phone_number_id, toCoin, { refresh: true });
+          return;
+        }
         const rawError = swapResult.error?.message || "Unknown server error";
         const friendly = await humanizeError(rawError, "execute a crypto swap");
         await sendWhatsApp(phone, friendly, phone_number_id);
@@ -4423,6 +4412,13 @@ async function handlePinFlowSubmission({
       });
 
       if (!sendRes.success) {
+        // External send whose quote expired: keep coin, chain, amount and
+        // address, get a fresh quote (new idempotency key) and let the user
+        // confirm it. P2P has no quote.
+        if (type !== "P2P" && isQuoteExpiredError(sendRes.error)) {
+          await requestSendQuote(phone, phone_number_id, { refresh: true });
+          return;
+        }
         const rawError = sendRes.error?.message || "Unknown server error";
         const friendly = await humanizeError(rawError, "send crypto");
         await sendWhatsApp(phone, friendly, phone_number_id);
@@ -4450,66 +4446,8 @@ async function handlePinFlowSubmission({
     // WITHDRAW QUOTE — PIN to generate quote
     // ─────────────────────────────────────────────
     case "WITHDRAW_QUOTE": {
-      const { coin, amount, channelId } = session.data.withdraw;
-
-      const quoteRes = await fetchWithdrawalQuote({
-        coin,
-        amount,
-        channelId,
-      });
-
-      if (!quoteRes.success) {
-        const rawError = quoteRes.error?.message || "Unknown server error";
-        const friendly = await humanizeError(
-          rawError,
-          "get a withdrawal quote",
-        );
-        await sendWhatsApp(phone, friendly, phone_number_id);
-        await updateSession(phone, {
-          data: { ...session.data, withdraw: null },
-        });
-        await sendMainMenu(phone, phone_number_id);
-        return;
-      }
-
-      const q = quoteRes.data;
-      const msgText = buildWithdrawalQuoteText(q);
-
-      await updateSession(phone, {
-        data: {
-          ...session.data,
-          withdraw: {
-            ...session.data.withdraw,
-            quoteId: q.quoteId ?? null,
-            idempotencyKey: `WITHDRAW-${randomUUID()}`,
-            step: "AWAITING_QUOTE_CONFIRM",
-          },
-        },
-      });
-
-      await sendWhatsApp(
-        phone,
-        {
-          type: "interactive",
-          interactive: {
-            type: "button",
-            body: { text: msgText },
-            action: {
-              buttons: [
-                {
-                  type: "reply",
-                  reply: { id: "QUOTE_CONFIRM_YES", title: "Yes, Proceed" },
-                },
-                {
-                  type: "reply",
-                  reply: { id: "WITHDRAW_CANCEL", title: "Cancel" },
-                },
-              ],
-            },
-          },
-        },
-        phone_number_id,
-      );
+      // Not triggered today (the quote needs no PIN); kept on the same path.
+      await requestWithdrawalQuote(phone, phone_number_id, session.data.withdraw?.amount);
       break;
     }
 
@@ -4519,6 +4457,7 @@ async function handlePinFlowSubmission({
     case "WITHDRAW_EXECUTE": {
       const {
         coin,
+        network,
         amount,
         accountNumber,
         accountName,
@@ -4531,6 +4470,9 @@ async function handlePinFlowSubmission({
 
       const execRes = await executeWithdrawal({
         coin,
+        // Must match the quote's chain, or the API answers 400 "…do not
+        // match this quote". networkId below is the bank, not this.
+        chain: network,
         amount,
         accountNumber,
         accountName,
@@ -4542,12 +4484,20 @@ async function handlePinFlowSubmission({
       });
 
       if (!execRes.success) {
-        const rawError = execRes.error?.message || "Unknown server error";
-        const friendly = await humanizeError(
-          rawError,
-          "execute a bank withdrawal",
+        // Quote expired (or no longer matches): keep coin, chain, amount,
+        // bank and account, get a fresh quote, and let the user confirm it.
+        if (isQuoteExpiredError(execRes.error)) {
+          await requestWithdrawalQuote(phone, phone_number_id, amount, {
+            refresh: true,
+          });
+          return;
+        }
+
+        await sendWhatsApp(
+          phone,
+          `⚠️ ${withdrawalErrorMessage(execRes.error)}`,
+          phone_number_id,
         );
-        await sendWhatsApp(phone, friendly, phone_number_id);
         await updateSession(phone, {
           data: { ...session.data, withdraw: null },
         });
@@ -4846,54 +4796,7 @@ async function handleItemSelection({
 
     // ── SWAP: to-coin ────────────────────────────────
     case "SWAP_TO": {
-      const toCoin = selectedId;
-      const { amount, fromCoin } = session.data?.swap || {};
-
-      const quote = await fetchSwapQuote({
-        fromCoin,
-        toCoin,
-        fromAmount: amount,
-      });
-
-      if (!quote.success) {
-        const rawError = quote.error?.message || "Unknown server error";
-        const friendly = await humanizeError(rawError, "get a swap quote");
-        await sendWhatsApp(phone, friendly, phone_number_id);
-        return;
-      }
-
-      await updateSession(phone, {
-        data: {
-          ...session.data,
-          swap: {
-            ...session.data.swap,
-            step: "AWAITING_SWAP_CONFIRM",
-            toCoin,
-            quote: quote.data.data,
-            quoteId: quote.data.data?.quoteId ?? null,
-          },
-        },
-      });
-
-      await sendWhatsApp(
-        phone,
-        {
-          type: "interactive",
-          interactive: {
-            type: "button",
-            body: {
-              text: buildSwapQuoteText(quote.data.data, { amount, fromCoin: fromCoin, toCoin }),
-            },
-            action: {
-              buttons: [
-                { type: "reply", reply: { id: "SWAP_CONFIRM_YES", title: "Yes, Swap" } },
-                { type: "reply", reply: { id: "SWAP_CANCEL", title: "Cancel" } },
-              ],
-            },
-          },
-        },
-        phone_number_id,
-      );
+      await requestSwapQuote(phone, phone_number_id, selectedId);
       return;
     }
 
@@ -5387,71 +5290,226 @@ function buildWithdrawalSubmittedText(r = {}, bank = {}) {
 }
 
 /**
- * Quote message for POST /withdrawal/quote. Response `data`:
- *   { quoteId, coin, network, totalDebit, vixaFee, networkFee, amountToBank,
- *     estimatedFiat, fiatCurrency, rate, expiresAt }
- * Any field that's missing drops its line instead of printing "undefined".
+ * The backend's own message for a failed withdrawal call. Its guide says to
+ * show `message` as is, so no AI rewording here.
  */
-function buildWithdrawalQuoteText(q = {}) {
-  const has = (v) => v !== undefined && v !== null && v !== "";
-  const coin = q.coin || "";
-  const fiat = q.fiatCurrency || "";
-  const money = (v) =>
-    Number(v).toLocaleString("en-NG", { maximumFractionDigits: 2 });
-  const fiatAmount = (v) =>
-    fiat === "NGN" ? `₦${money(v)}` : `${money(v)} ${fiat}`.trim();
-
-  const lines = [];
-  if (has(q.totalDebit)) lines.push(`Withdrawing: ${q.totalDebit} ${coin}`.trim());
-
-  const fees = [q.vixaFee, q.networkFee].filter(has).map(Number);
-  if (fees.length) {
-    // toFixed(8) trims float noise (0.016 + 0.025564 = 0.041564000000000005).
-    const totalFees = Number(fees.reduce((a, b) => a + b, 0).toFixed(8));
-    lines.push(`Fees: ${totalFees} ${coin}`.trim());
-  }
-
-  if (has(q.estimatedFiat))
-    lines.push(`You'll receive: ≈ ${money(q.estimatedFiat)} ${fiat}`.trim());
-  if (has(q.rate) && coin) lines.push(`Rate: 1 ${coin} = ${fiatAmount(q.rate)}`);
-
-  if (has(q.expiresAt)) {
-    const expiry = new Date(q.expiresAt);
-    if (!isNaN(expiry)) {
-      lines.push(
-        `Expires: ${expiry.toLocaleTimeString("en-NG", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-          timeZone: "Africa/Lagos",
-        })}`,
-      );
-    }
-  }
-
-  if (!lines.length) lines.push("Your quote is ready.");
-
-  return `📊 *Withdrawal Quote*\n\n${lines.join("\n")}\n\nDo you want to proceed?`;
+function withdrawalErrorMessage(error) {
+  // A string is a transport error (timeout, ECONNREFUSED): not for users.
+  const m = error && typeof error === "object" ? error.message : null;
+  return m && String(m).trim()
+    ? String(m).trim()
+    : "Something went wrong with your withdrawal. Please try again.";
 }
 
-async function sendWithdrawTypeMenu(to, phone_number_id) {
+/**
+ * POST /withdrawal/quote for the coin + chain in the session and show it.
+ *   ok                       → quote + [Yes, Proceed] [Cancel]
+ *   400 hasEnoughBalance:false → quote with the shortfall, ask a new amount
+ *   any other error          → the backend's message, back to the menu
+ *
+ * refresh: the old quote expired after the bank and account were set. The
+ * new quote is shown as "updated" and its Yes goes straight to the PIN
+ * (REQUOTE_CONFIRM_YES) instead of back to the bank list.
+ */
+async function requestWithdrawalQuote(to, phone_number_id, amount, { refresh = false } = {}) {
+  const session = await getSession(to);
+  const w = session.data.withdraw || {};
+
+  const quoteRes = await fetchWithdrawalQuote({
+    coin: w.coin,
+    chain: w.network,
+    amount,
+    channelId: w.channelId,
+  });
+
+  if (!quoteRes.success) {
+    const err = quoteRes.error;
+    const short = err && typeof err === "object" ? err.data : null;
+
+    // Short on that chain: data still holds the full quote.
+    if (short && short.hasEnoughBalance === false) {
+      await updateSession(to, {
+        data: { ...session.data, withdraw: { ...w, step: "ENTER_AMOUNT" } },
+      });
+      await sendWhatsApp(
+        to,
+        buildWithdrawalQuoteText(short, { network: w.network, ask: false }) +
+          "\n\nPlease enter a smaller amount, or type *cancel*.",
+        phone_number_id,
+      );
+      return;
+    }
+
+    await sendWhatsApp(to, `⚠️ ${withdrawalErrorMessage(err)}`, phone_number_id);
+    await updateSession(to, { data: { ...session.data, withdraw: null } });
+    await sendMainMenu(to, phone_number_id);
+    return;
+  }
+
+  const q = quoteRes.data || {};
+  await updateSession(to, {
+    data: {
+      ...session.data,
+      withdraw: {
+        ...w,
+        amount,
+        // The quote's canonical chain, so execute sends exactly what was quoted.
+        network: q.chain || w.network,
+        // Execute needs both. The key is made once per quote so a retried or
+        // double-tapped execute is the same withdrawal.
+        quoteId: q.quoteId ?? null,
+        quoteExpiresAt: q.quoteExpiresAt || q.expiresAt || null,
+        quoteFetchedAt: Date.now(),
+        idempotencyKey: `WITHDRAW-${randomUUID()}`,
+        step: refresh ? "AWAITING_REQUOTE_CONFIRM" : "AWAITING_QUOTE_CONFIRM",
+      },
+    },
+  });
+
+  const quoteText = buildWithdrawalQuoteText(q, { network: w.network });
+
   await sendWhatsApp(
     to,
     {
       type: "interactive",
       interactive: {
-        type: "list",
-        body: { text: "How would you like to withdraw?" },
+        type: "button",
+        body: {
+          text: refresh
+            ? `⏳ Your previous quote expired. Here's the updated one 👇\n\n${quoteText}`
+            : quoteText,
+        },
         action: {
-          button: "Select Option",
-          sections: [
-            {
-              title: "Withdrawal Options",
-              rows: [
-                { id: "WITHDRAW_TYPE_USDT", title: "Withdraw in USDT" },
-                { id: "WITHDRAW_TYPE_OTHER", title: "Withdraw other coin" },
-              ],
-            },
+          buttons: [
+            refresh
+              ? { type: "reply", reply: { id: "REQUOTE_CONFIRM_YES", title: "Yes, Withdraw" } }
+              : { type: "reply", reply: { id: "QUOTE_CONFIRM_YES", title: "Yes, Proceed" } },
+            { type: "reply", reply: { id: "WITHDRAW_CANCEL", title: "Cancel" } },
+          ],
+        },
+      },
+    },
+    phone_number_id,
+  );
+}
+
+/**
+ * GET /swap/quote for the from-coin and amount in the session and show it
+ * with Yes, Swap / Cancel.
+ *
+ * refresh: the old quote expired (caught on Yes, Swap or by execute). The
+ * new quote is shown as "updated"; if it can't be fetched the swap ends.
+ */
+async function requestSwapQuote(to, phone_number_id, toCoin, { refresh = false } = {}) {
+  const session = await getSession(to);
+  const s = session.data?.swap || {};
+  const { amount, fromCoin } = s;
+
+  const quote = await fetchSwapQuote({ fromCoin, toCoin, fromAmount: amount });
+
+  if (!quote.success) {
+    const rawError = quote.error?.message || "Unknown server error";
+    const friendly = await humanizeError(rawError, "get a swap quote");
+    await sendWhatsApp(to, friendly, phone_number_id);
+    if (refresh) {
+      await updateSession(to, { data: { ...session.data, swap: null } });
+      await sendMainMenu(to, phone_number_id);
+    }
+    return;
+  }
+
+  const q = quote.data?.data || {};
+  await updateSession(to, {
+    data: {
+      ...session.data,
+      swap: {
+        ...s,
+        step: "AWAITING_SWAP_CONFIRM",
+        toCoin,
+        quote: q,
+        quoteId: q.quoteId ?? null,
+        quoteFetchedAt: Date.now(),
+      },
+    },
+  });
+
+  const text = buildSwapQuoteText(q, { amount, fromCoin, toCoin });
+  await sendWhatsApp(
+    to,
+    {
+      type: "interactive",
+      interactive: {
+        type: "button",
+        body: { text: refresh ? QUOTE_REFRESHED_PREFIX + text : text },
+        action: {
+          buttons: [
+            { type: "reply", reply: { id: "SWAP_CONFIRM_YES", title: "Yes, Swap" } },
+            { type: "reply", reply: { id: "SWAP_CANCEL", title: "Cancel" } },
+          ],
+        },
+      },
+    },
+    phone_number_id,
+  );
+}
+
+/**
+ * POST /crypto/send/quote for the coin, chain, amount and address in the
+ * session (external sends only; P2P has no quote) and show it with
+ * Yes, Send / Cancel. Every quote gets its own idempotency key.
+ *
+ * refresh: the old quote expired (caught on Yes, Send or by execute). The
+ * new quote is shown as "updated".
+ */
+async function requestSendQuote(to, phone_number_id, { refresh = false } = {}) {
+  const session = await getSession(to);
+  const send = session.data?.send || {};
+  const { coin, amount, chain, address } = send;
+
+  const quoteRes = await fetchSendQuote({
+    coin,
+    chain: chain?.chain,
+    amount,
+    externalAddress: address,
+  });
+
+  if (!quoteRes.success || !quoteRes.data?.data?.quoteId) {
+    const rawError = quoteRes.error?.message || "Unknown server error";
+    const friendly = await humanizeError(rawError, "get a send quote");
+    await sendWhatsApp(to, friendly, phone_number_id);
+    await updateSession(to, { data: { ...session.data, send: null } });
+    await sendMainMenu(to, phone_number_id);
+    return;
+  }
+
+  const q = quoteRes.data.data;
+  await updateSession(to, {
+    data: {
+      ...session.data,
+      send: {
+        ...send,
+        quote: q,
+        quoteId: q.quoteId,
+        quoteFetchedAt: Date.now(),
+        // Made once per quote so a retried execute is the same send.
+        idempotencyKey: `SEND-${randomUUID()}`,
+        step: "AWAITING_SEND_CONFIRM",
+      },
+    },
+  });
+
+  const text = buildSendQuoteText(q, address);
+  await sendWhatsApp(
+    to,
+    {
+      type: "interactive",
+      interactive: {
+        type: "button",
+        body: { text: refresh ? QUOTE_REFRESHED_PREFIX + text : text },
+        action: {
+          buttons: [
+            { type: "reply", reply: { id: "SEND_CONFIRM_YES", title: "Yes, Send" } },
+            { type: "reply", reply: { id: "SEND_CANCEL", title: "Cancel" } },
           ],
         },
       },
@@ -5569,20 +5627,7 @@ async function safeRouteToFlow(flow, from, phone_number_id, sessionData) {
 async function routeToFlow(flow, from, phone_number_id, sessionData) {
   switch (flow) {
     case "DEPOSIT": {
-      await updateSession(from, {
-        data: {
-          ...sessionData,
-          pendingDeposit: true,
-          depositCoin: "USDT",
-          depositChain: "SOL",
-          depositCurrency: "NGN",
-        },
-      });
-      await sendWhatsApp(
-        from,
-        "💰 Please enter the amount in NGN you want to deposit for your USDT wallet:",
-        phone_number_id,
-      );
+      await startDeposit(from, phone_number_id, sessionData);
       break;
     }
     case "WITHDRAW": {
@@ -5667,10 +5712,8 @@ async function routeToFlow(flow, from, phone_number_id, sessionData) {
         day: "numeric",
         year: "numeric",
       });
-      let balanceText = `Hi ${me.firstName} 👋\n\n💼 *Your Wallet Balances*\n\n`;
-      balanceText += balances?.length
-        ? balances.map((b) => `• ${b.coin}: ${b.balance}`).join("\n")
-        : "You currently have no wallet balances.";
+      let balanceText = `Hi${withName(me)} 👋\n\n💼 *Your Wallet Balances*\n\n`;
+      balanceText += formatBalanceLines(balances) || "You currently have no wallet balances.";
       balanceText += `\n\n📅 Last updated: ${formattedDate}`;
       await sendWhatsApp(from, balanceText, phone_number_id);
       await sendMainMenu(from, phone_number_id);
@@ -6210,6 +6253,472 @@ async function triggerCountrySelectionFlow(
   }
   console.log("triggerCountrySelectionFlow sent to", toPhone);
   return true;
+}
+
+/* ------------- Deposit: coin + chain selection Flow ------------- */
+
+/**
+ * Entry point for every deposit (menu button and AI intent). Loads the
+ * depositable coins and opens the deposit asset Flow (SELECT_COIN ->
+ * SELECT_CHAIN). The NGN amount is asked only after the Flow completes,
+ * in handleDepositAssetSelection.
+ */
+async function startDeposit(to, phone_number_id, sessionData) {
+  const base = sessionData ?? (await getSession(to)).data ?? {};
+
+  // No amount entry until coin + chain are chosen, so a stray text isn't
+  // taken as the deposit amount.
+  await updateSession(to, {
+    data: {
+      ...base,
+      phone_number_id,
+      pendingDeposit: false,
+      awaitingDepositPin: false,
+      depositCoin: null,
+      depositChain: null,
+      depositCurrency: "NGN",
+    },
+  });
+
+  if (!DEPOSIT_ASSET_FLOW_ID) {
+    console.error("startDeposit: DEPOSIT_ASSET_FLOW_ID is not set");
+    await sendWhatsApp(
+      to,
+      "⚠️ Deposits are unavailable right now. Please try again later.",
+      phone_number_id,
+    );
+    return;
+  }
+
+  const res = await getDepositAssets();
+  if (!res.success || !res.assets.length) {
+    await sendWhatsApp(
+      to,
+      res.success
+        ? "⚠️ No coins are available to deposit right now."
+        : "⚠️ Unable to load deposit options right now. Please try again shortly.",
+      phone_number_id,
+    );
+    return;
+  }
+
+  const coins = res.assets.slice(0, 200).map((a) => {
+    const n = a.chains.length;
+    return {
+      id: a.coin,
+      title: a.coin.substring(0, 30),
+      description: `${n} network${n === 1 ? "" : "s"} available`,
+    };
+  });
+
+  const sent = await triggerDepositAssetFlow(to, phone_number_id, coins);
+  if (!sent) {
+    await sendWhatsApp(
+      to,
+      "⚠️ Unable to open deposit options right now. Please try again shortly.",
+      phone_number_id,
+    );
+  }
+}
+
+async function triggerDepositAssetFlow(toPhone, phone_number_id, coins) {
+  if (!WHATSAPP_TOKEN || !phone_number_id) {
+    console.log("[MOCK DEPOSIT ASSET FLOW] to:", toPhone);
+    return false;
+  }
+
+  const url = `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${phone_number_id}/messages`;
+
+  const body = {
+    messaging_product: "whatsapp",
+    to: toPhone,
+    type: "interactive",
+    interactive: {
+      type: "flow",
+      body: { text: "💰 Choose the coin and network you want to deposit" },
+      action: {
+        name: "flow",
+        parameters: {
+          flow_id: DEPOSIT_ASSET_FLOW_ID,
+          flow_token: `${toPhone}::DEPOSIT_ASSET`,
+          flow_cta: "Select Coin",
+          flow_message_version: "3",
+          flow_action: "navigate",
+          flow_action_payload: {
+            screen: "SELECT_COIN",
+            data: {
+              heading: "Which coin do you want to deposit?",
+              coins,
+            },
+          },
+        },
+      },
+    },
+  };
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const debug = await res.text();
+    console.error("triggerDepositAssetFlow failed:", res.status, debug);
+    logger.error?.("flow send rejected", {
+      flow: "DEPOSIT_ASSET",
+      status: res.status,
+      debug,
+    });
+    return false;
+  }
+  console.log("triggerDepositAssetFlow sent to", toPhone);
+  return true;
+}
+
+/**
+ * Flow data_exchange callbacks run outside any user context, and getToken()
+ * refuses to work there. Open the user's context, restore (or silently
+ * refresh) their token, then run fn.
+ */
+async function withFlowUserToken(phone, fn) {
+  return runWithUserContext(phone, async () => {
+    let session = await getSession(phone);
+    restoreCachedToken(session.data);
+
+    if (!isSessionTokenValid(session.data) && session.data?.refreshToken) {
+      const r = await refreshAccessToken({
+        phoneNumber: phone,
+        refreshToken: session.data.refreshToken,
+      });
+      if (r?.success) {
+        session = await getSession(phone);
+        restoreCachedToken(session.data);
+      }
+    }
+
+    return fn();
+  });
+}
+
+/**
+ * Coin + network picker for withdrawals, shown once the country and payout
+ * channel are known. Coins come from GET /withdrawal/assets. Falls back to
+ * the old USDT / other-coin menu when the Flow can't be used, so a
+ * withdrawal is never stuck.
+ */
+async function startWithdrawAssetSelection(to, phone_number_id) {
+  const res = await getWithdrawalAssets();
+  if (res.success && !res.assets.length) {
+    await sendWhatsApp(to, "⚠️ You have no balances to withdraw.", phone_number_id);
+    return;
+  }
+  if (!res.success) {
+    // Every withdrawal now needs a coin + chain, and this is the only source.
+    await sendWhatsApp(
+      to,
+      "⚠️ Unable to load your withdrawal options right now. Please try again shortly.",
+      phone_number_id,
+    );
+    return;
+  }
+
+  const session = await getSession(to);
+  await updateSession(to, {
+    data: {
+      ...session.data,
+      withdraw: {
+        ...session.data.withdraw,
+        coin: null,
+        network: null,
+        step: "SELECT_COIN",
+      },
+    },
+  });
+
+  const coins = res.assets.slice(0, 200).map((a) => ({
+    id: a.coin,
+    title: a.coin.substring(0, 30),
+    description: (
+      `Available: ${formatCryptoAmount(a.availableBalance)}` +
+      (a.needsConvert ? " · swapped to USDT" : "")
+    ).substring(0, 300),
+  }));
+
+  if (!WITHDRAW_ASSET_FLOW_ID) {
+    console.error("startWithdrawAssetSelection: WITHDRAW_ASSET_FLOW_ID is not set");
+  }
+  const sent =
+    WITHDRAW_ASSET_FLOW_ID && (await triggerWithdrawAssetFlow(to, phone_number_id, coins));
+  if (!sent) await sendWithdrawAssetList(to, phone_number_id, res.assets);
+}
+
+/**
+ * Fallback when the Flow can't be used: one list row per coin + network
+ * (WhatsApp lists hold 10 rows). Row id: WA|<coin>|<network>.
+ */
+async function sendWithdrawAssetList(to, phone_number_id, assets) {
+  const rows = assets
+    .flatMap((a) =>
+      a.networks.map((n) => ({
+        id: `WA|${a.coin}|${n.network}`.substring(0, 200),
+        title: `${a.coin} · ${chainLabel(n.network)}`.substring(0, 24),
+        description: (
+          `Available: ${formatCryptoAmount(n.available)} ${a.coin}` +
+          (n.needsConvert ? " · swapped to USDT" : "")
+        ).substring(0, 72),
+      })),
+    )
+    .slice(0, 10);
+
+  await sendWhatsApp(
+    to,
+    {
+      type: "interactive",
+      interactive: {
+        type: "list",
+        body: { text: "💸 Choose the coin and network you want to withdraw" },
+        action: {
+          button: "Select",
+          sections: [{ title: "Withdraw from", rows }],
+        },
+      },
+    },
+    phone_number_id,
+  );
+}
+
+async function triggerWithdrawAssetFlow(toPhone, phone_number_id, coins) {
+  if (!WHATSAPP_TOKEN || !phone_number_id) {
+    console.log("[MOCK WITHDRAW ASSET FLOW] to:", toPhone);
+    return false;
+  }
+
+  const url = `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${phone_number_id}/messages`;
+
+  const body = {
+    messaging_product: "whatsapp",
+    to: toPhone,
+    type: "interactive",
+    interactive: {
+      type: "flow",
+      body: { text: "💸 Choose the coin and network you want to withdraw" },
+      action: {
+        name: "flow",
+        parameters: {
+          flow_id: WITHDRAW_ASSET_FLOW_ID,
+          flow_token: `${toPhone}::WITHDRAW_ASSET`,
+          flow_cta: "Select Coin",
+          flow_message_version: "3",
+          flow_action: "navigate",
+          flow_action_payload: {
+            screen: "WITHDRAW_SELECT_COIN",
+            data: {
+              heading: "Which coin do you want to withdraw?",
+              coins,
+            },
+          },
+        },
+      },
+    },
+  };
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const debug = await res.text();
+    console.error("triggerWithdrawAssetFlow failed:", res.status, debug);
+    logger.error?.("flow send rejected", {
+      flow: "WITHDRAW_ASSET",
+      status: res.status,
+      debug,
+    });
+    return false;
+  }
+  console.log("triggerWithdrawAssetFlow sent to", toPhone);
+  return true;
+}
+
+/**
+ * data_exchange response for the withdraw Flow's "Next" tap: the
+ * WITHDRAW_SELECT_NETWORK screen for the chosen coin. On failure it stays
+ * on WITHDRAW_SELECT_COIN and WhatsApp shows `error_message` as a banner.
+ */
+async function buildWithdrawNetworkScreen(coin, flowToken) {
+  const stay = (error_message) => ({
+    screen: "WITHDRAW_SELECT_COIN",
+    data: { error_message },
+  });
+
+  if (!coin) return stay("Please select a coin.");
+
+  const phone = String(flowToken || "").split("::")[0];
+  if (!phone) return stay("Your session has expired. Please start the withdrawal again.");
+
+  const res = await withFlowUserToken(phone, () => getWithdrawalAssets());
+  const wanted = String(coin).toUpperCase();
+  const asset = res.assets.find((a) => a.coin.toUpperCase() === wanted);
+
+  if (!res.success || !asset) {
+    console.error(
+      "buildWithdrawNetworkScreen: no networks for",
+      coin,
+      res.error || "(coin not in response)",
+    );
+    return stay(`Couldn't load networks for ${coin}. Please try again.`);
+  }
+
+  const networks = asset.networks.slice(0, 200).map((n) => ({
+    id: n.network,
+    title: chainLabel(n.network).substring(0, 30),
+    description: (
+      `Available: ${formatCryptoAmount(n.available)} ${asset.coin}` +
+      (n.needsConvert ? " · swapped to USDT" : "")
+    ).substring(0, 300),
+  }));
+
+  return {
+    screen: "WITHDRAW_SELECT_NETWORK",
+    data: {
+      coin: asset.coin,
+      heading: `Select the network to withdraw your ${asset.coin} from`,
+      // A hint, never a block: the backend swaps these to USDT itself.
+      notice: asset.networks.some((n) => n.needsConvert)
+        ? "Networks marked \"swapped to USDT\" are converted to USDT before they're paid out."
+        : "Only networks with a balance are shown.",
+      networks,
+    },
+  };
+}
+
+/** Withdraw asset Flow completed: store coin + network, then ask the amount. */
+async function handleWithdrawAssetSelection({ phone, phone_number_id, coin, network }) {
+  if (!coin) {
+    console.warn("Withdraw asset flow completed without coin:", { coin, network });
+    await sendWhatsApp(
+      phone,
+      "⚠️ I didn't get your coin. Let's try that again.",
+      phone_number_id,
+    );
+    await startWithdrawAssetSelection(phone, phone_number_id);
+    return;
+  }
+
+  const session = await getSession(phone);
+  await updateSession(phone, {
+    data: {
+      ...session.data,
+      phone_number_id,
+      withdraw: {
+        ...session.data.withdraw,
+        coin,
+        // Kept for display and for when the API takes a network. Quote and
+        // execute don't accept one today (the backend picks the chain).
+        network: network || null,
+        step: "ENTER_AMOUNT",
+      },
+    },
+  });
+
+  const on = network ? ` (${chainLabel(network)})` : "";
+  await sendWhatsApp(
+    phone,
+    `💰 Please enter the amount of *${coin}*${on} you want to withdraw:`,
+    phone_number_id,
+  );
+}
+
+/**
+ * data_exchange response for the deposit asset Flow's "Next" tap: the
+ * SELECT_CHAIN screen for the chosen coin. On failure it stays on
+ * SELECT_COIN and WhatsApp shows `error_message` as a banner.
+ */
+async function buildDepositChainScreen(coin, flowToken) {
+  const stay = (error_message) => ({
+    screen: "SELECT_COIN",
+    data: { error_message },
+  });
+
+  if (!coin) return stay("Please select a coin.");
+
+  // The callback route runs outside any user context, and getToken() refuses
+  // to work there. The flow token is `${phone}::DEPOSIT_ASSET`, so open that
+  // user's context and restore (or silently refresh) their token first.
+  const phone = String(flowToken || "").split("::")[0];
+  if (!phone) return stay("Your session has expired. Please start the deposit again.");
+
+  const res = await withFlowUserToken(phone, () => getDepositAssets({ coin }));
+  const wanted = String(coin).toUpperCase();
+  const asset = res.assets.find((a) => a.coin.toUpperCase() === wanted);
+
+  if (!res.success || !asset) {
+    console.error(
+      "buildDepositChainScreen: no chains for",
+      coin,
+      res.error || "(coin not in response)",
+    );
+    return stay(`Couldn't load networks for ${coin}. Please try again.`);
+  }
+
+  const chains = asset.chains.slice(0, 200).map((ch) => {
+    return {
+      id: String(ch.chain),
+      title: chainLabel(ch.chain).substring(0, 30),
+    };
+  });
+
+  return {
+    screen: "SELECT_CHAIN",
+    data: {
+      coin: asset.coin,
+      heading: `Select the network for your ${asset.coin} deposit`,
+      notice: `Your ${asset.coin} will be credited on the network you pick.`,
+      chains,
+    },
+  };
+}
+
+/** Deposit asset Flow completed: store coin + chain, then ask the amount. */
+async function handleDepositAssetSelection({ phone, phone_number_id, coin, chain }) {
+  if (!coin || !chain) {
+    console.warn("Deposit asset flow completed without coin/chain:", { coin, chain });
+    await sendWhatsApp(
+      phone,
+      "⚠️ I didn't get your coin and network. Let's try that again.",
+      phone_number_id,
+    );
+    await startDeposit(phone, phone_number_id);
+    return;
+  }
+
+  const session = await getSession(phone);
+  await updateSession(phone, {
+    data: {
+      ...(session.data || {}),
+      phone_number_id,
+      pendingDeposit: true,
+      awaitingDepositPin: false,
+      depositCoin: coin,
+      depositChain: chain,
+      depositCurrency: "NGN",
+    },
+  });
+
+  await sendWhatsApp(
+    phone,
+    `💰 Please enter the amount in NGN you want to deposit for your *${coin}* wallet (${chainLabel(chain)}):`,
+    phone_number_id,
+  );
 }
 
 /**
