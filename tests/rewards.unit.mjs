@@ -130,11 +130,11 @@ await test("isPassActive: status and expiry", () => {
 
 // ── Progress bar ─────────────────────────────────────────────────────
 await test("progress bar from the server's progressPct", () => {
-  assert(messages.progressBar(40) === "▓▓▓▓░░░░░░ 40%", messages.progressBar(40));
-  assert(messages.progressBar(0) === "░░░░░░░░░░ 0%", messages.progressBar(0));
-  assert(messages.progressBar(100) === "▓▓▓▓▓▓▓▓▓▓ 100%", messages.progressBar(100));
-  assert(messages.progressBar(140) === "▓▓▓▓▓▓▓▓▓▓ 100%", "not clamped high");
-  assert(messages.progressBar(-5) === "░░░░░░░░░░ 0%", "not clamped low");
+  assert(messages.progressBar(40) === "🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%", messages.progressBar(40));
+  assert(messages.progressBar(0) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", messages.progressBar(0));
+  assert(messages.progressBar(100) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", messages.progressBar(100));
+  assert(messages.progressBar(140) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", "not clamped high");
+  assert(messages.progressBar(-5) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", "not clamped low");
   assert(messages.progressBar(null) === null, "bar without a figure");
 });
 
@@ -160,7 +160,7 @@ await test("KYC nudge: deposit target, Deposit now + My Rewards", () => {
 await test("card (active): bar, deposited, left, days, buttons", () => {
   const m = messages.rewardsCard(pass(), NOW);
   const t = bodyOf(m);
-  assert(t.includes("▓▓▓▓░░░░░░ 40%"), t);
+  assert(t.includes("🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%"), t);
   assert(t.includes("*Deposited:* $4 of $10"), t);
   assert(t.includes("*Left:* $6 to unlock ₦5,000"), t);
   assert(t.includes("12 days left"), t);

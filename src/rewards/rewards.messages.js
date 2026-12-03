@@ -40,12 +40,12 @@ export function daysLeft(expiresAt, now = new Date()) {
   return Math.max(0, Math.ceil((expiresAt - now) / DAY));
 }
 
-/** `▓▓▓▓░░░░░░ 40%` from the server's progressPct; null if it sent none. */
+/** `🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%` from the server's progressPct; null if it sent none. */
 export function progressBar(progressPct) {
   if (progressPct === null || progressPct === undefined) return null;
   const pct = Math.min(100, Math.max(0, Math.round(progressPct)));
   const filled = Math.round((pct / 100) * BAR_CELLS);
-  return `${"▓".repeat(filled)}${"░".repeat(BAR_CELLS - filled)} ${pct}%`;
+  return `${"🟩".repeat(filled)}${"⬜".repeat(BAR_CELLS - filled)} ${pct}%`;
 }
 
 function target(pass) {
