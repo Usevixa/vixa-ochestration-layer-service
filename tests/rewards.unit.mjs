@@ -133,9 +133,55 @@ await test("progress bar from the server's progressPct", () => {
   assert(messages.progressBar(40) === "🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%", messages.progressBar(40));
   assert(messages.progressBar(0) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", messages.progressBar(0));
   assert(messages.progressBar(100) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", messages.progressBar(100));
-  assert(messages.progressBar(140) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", "not clamped high");
-  assert(messages.progressBar(-5) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", "not clamped low");
+  // The number is always the server's own; only the squares are capped.
+  assert(messages.progressBar(140) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 140%", messages.progressBar(140));
+  assert(messages.progressBar(-5) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ -5%", messages.progressBar(-5));
   assert(messages.progressBar(null) === null, "bar without a figure");
+});
+
+// ── No rounding; dates carry the year ────────────────────────────────
+await test("no rounding: amounts and percentage shown exactly as sent", () => {
+  assert(messages.formatUsd(1.318132) === "$1.318132", messages.formatUsd(1.318132));
+  assert(messages.formatUsd(5.29185736) === "$5.29185736", messages.formatUsd(5.29185736));
+  assert(messages.formatUsd(0.0000001) === "$0.0000001", messages.formatUsd(0.0000001));
+  assert(messages.formatNgn(1234567.891) === "₦1,234,567.891", messages.formatNgn(1234567.891));
+  assert(messages.formatNgn(5000) === "₦5,000", messages.formatNgn(5000));
+  assert(messages.progressBar(43.16).endsWith(" 43.16%"), messages.progressBar(43.16));
+});
+
+await test("no rounding up: bar squares and days left round down", () => {
+  assert(messages.progressBar(99.9) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜ 99.9%", messages.progressBar(99.9));
+  assert(messages.progressBar(49.99).startsWith("🟩🟩🟩🟩⬜"), messages.progressBar(49.99));
+  assert(messages.daysLeft(new Date(NOW.getTime() + 29.9 * DAY), NOW) === 29, "29.9 days shown as 30");
+  assert(messages.daysLeft(new Date(NOW.getTime() + 0.5 * DAY), NOW) === 0, "half a day shown as 1");
+});
+
+await test("card with exact figures from the server", () => {
+  const t = bodyOf(messages.rewardsCard(pass({
+    cumulativeUsd: 4.316132, amountLeftUsd: 5.683868, progressPct: 43.16132,
+  }), NOW));
+  assert(t.includes("🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 43.16132%"), t);
+  assert(t.includes("*Deposited:* $4.316132 of $10"), t);
+  assert(t.includes("*Left:* $5.683868 to unlock ₦5,000"), t);
+});
+
+await test("dates carry the year (Lagos time)", () => {
+  assert(messages.formatDate(new Date("2027-01-02T13:45:00Z")) === "2 Jan 2027", "no year");
+  // 23:30 UTC on 1 Jan is 00:30 on 2 Jan in Lagos.
+  assert(messages.formatDate(new Date("2027-01-01T23:30:00Z")) === "2 Jan 2027", "not Lagos time");
+  const p = pass({ expiresAt: "2027-01-02T13:45:00Z" });
+  const now = new Date("2026-12-03T12:00:00Z");
+  assert(bodyOf(messages.rewardsCard(p, now)).includes("(ends 2 Jan 2027)"), "card");
+  assert(messages.welcomePassMessage(p, now).includes("(by 2 Jan 2027)"), "signup");
+  assert(bodyOf(messages.kycVerifiedNudge(p, now)).includes("(by 2 Jan 2027)"), "kyc");
+  assert(messages.depositProgressMessage(p, {}, now).includes("(ends 2 Jan 2027)"), "progress");
+  assert(bodyOf(messages.rewardsCard(pass({ status: "EXPIRED", expiresAt: "2027-01-02T13:45:00Z" }), now)).includes("2 Jan 2027"), "expired");
+});
+
+await test("last day says 'less than a day', not '0 days'", () => {
+  const p = pass({ expiresAt: new Date(NOW.getTime() + 0.5 * DAY).toISOString() });
+  assert(bodyOf(messages.rewardsCard(p, NOW)).includes("less than a day left"), bodyOf(messages.rewardsCard(p, NOW)));
+  assert(messages.welcomePassMessage(p, NOW).includes("within less than a day"), messages.welcomePassMessage(p, NOW));
 });
 
 // ── Message copy ─────────────────────────────────────────────────────
