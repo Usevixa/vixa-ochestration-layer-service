@@ -133,9 +133,55 @@ await test("progress bar from the server's progressPct", () => {
   assert(messages.progressBar(40) === "🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%", messages.progressBar(40));
   assert(messages.progressBar(0) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", messages.progressBar(0));
   assert(messages.progressBar(100) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", messages.progressBar(100));
-  assert(messages.progressBar(140) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100%", "not clamped high");
-  assert(messages.progressBar(-5) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0%", "not clamped low");
+  // The number is always the server's own; only the squares are capped.
+  assert(messages.progressBar(140) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 140%", messages.progressBar(140));
+  assert(messages.progressBar(-5) === "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ -5%", messages.progressBar(-5));
   assert(messages.progressBar(null) === null, "bar without a figure");
+});
+
+// ── No rounding; dates carry the year ────────────────────────────────
+await test("no rounding: amounts and percentage shown exactly as sent", () => {
+  assert(messages.formatUsd(1.318132) === "$1.318132", messages.formatUsd(1.318132));
+  assert(messages.formatUsd(5.29185736) === "$5.29185736", messages.formatUsd(5.29185736));
+  assert(messages.formatUsd(0.0000001) === "$0.0000001", messages.formatUsd(0.0000001));
+  assert(messages.formatNgn(1234567.891) === "₦1,234,567.891", messages.formatNgn(1234567.891));
+  assert(messages.formatNgn(5000) === "₦5,000", messages.formatNgn(5000));
+  assert(messages.progressBar(43.16).endsWith(" 43.16%"), messages.progressBar(43.16));
+});
+
+await test("no rounding up: bar squares and days left round down", () => {
+  assert(messages.progressBar(99.9) === "🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜ 99.9%", messages.progressBar(99.9));
+  assert(messages.progressBar(49.99).startsWith("🟩🟩🟩🟩⬜"), messages.progressBar(49.99));
+  assert(messages.daysLeft(new Date(NOW.getTime() + 29.9 * DAY), NOW) === 29, "29.9 days shown as 30");
+  assert(messages.daysLeft(new Date(NOW.getTime() + 0.5 * DAY), NOW) === 0, "half a day shown as 1");
+});
+
+await test("card with exact figures from the server", () => {
+  const t = bodyOf(messages.rewardsCard(pass({
+    cumulativeUsd: 4.316132, amountLeftUsd: 5.683868, progressPct: 43.16132,
+  }), NOW));
+  assert(t.includes("🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 43.16132%"), t);
+  assert(t.includes("*Deposited:* $4.316132 of $10"), t);
+  assert(t.includes("*Left:* $5.683868 to unlock ₦5,000"), t);
+});
+
+await test("dates carry the year (Lagos time)", () => {
+  assert(messages.formatDate(new Date("2027-01-02T13:45:00Z")) === "2 Jan 2027", "no year");
+  // 23:30 UTC on 1 Jan is 00:30 on 2 Jan in Lagos.
+  assert(messages.formatDate(new Date("2027-01-01T23:30:00Z")) === "2 Jan 2027", "not Lagos time");
+  const p = pass({ expiresAt: "2027-01-02T13:45:00Z" });
+  const now = new Date("2026-12-03T12:00:00Z");
+  assert(bodyOf(messages.rewardsCard(p, now)).includes("(ends 2 Jan 2027)"), "card");
+  assert(messages.welcomePassMessage(p, now).includes("(by 2 Jan 2027)"), "signup");
+  assert(bodyOf(messages.kycVerifiedNudge(p, now)).includes("(by 2 Jan 2027)"), "kyc");
+  assert(messages.depositProgressMessage(p, {}, now).includes("(ends 2 Jan 2027)"), "progress");
+  assert(bodyOf(messages.rewardsCard(pass({ status: "EXPIRED", expiresAt: "2027-01-02T13:45:00Z" }), now)).includes("2 Jan 2027"), "expired");
+});
+
+await test("last day says 'less than a day', not '0 days'", () => {
+  const p = pass({ expiresAt: new Date(NOW.getTime() + 0.5 * DAY).toISOString() });
+  assert(bodyOf(messages.rewardsCard(p, NOW)).includes("less than a day left"), bodyOf(messages.rewardsCard(p, NOW)));
+  assert(messages.welcomePassMessage(p, NOW).includes("within less than a day"), messages.welcomePassMessage(p, NOW));
 });
 
 // ── Message copy ─────────────────────────────────────────────────────
@@ -306,7 +352,8 @@ await test("on + stub: typed request answered; hooks send their messages", async
   await handlers.afterSignup(args);
   await handlers.afterKycVerified(args);
   await handlers.afterDepositConfirmed(args);
-  assert(r.calls.length === 4, `expected 4 sends, got ${r.calls.length}`);
+  // The card already showed 40%, so the deposit hook doesn't repeat 40%.
+  assert(r.calls.length === 3, `expected 3 sends, got ${r.calls.length}`);
 });
 
 await test("on: unlock message is sent once per user, then remembered", async () => {
@@ -328,6 +375,111 @@ await test("on: unlock message is sent once per user, then remembered", async ()
     stub.data.status = saved;
   }
 });
+
+// ── After-message progress check ─────────────────────────────────────
+// Deposits are announced by another service; the bot notices new progress
+// when the user next writes. These pin down when it speaks and when it stays
+// quiet.
+{
+  const { updateSession, getSession } = await import("../src/services/session.service.js");
+  const { STUB_WELCOME_PASS: stub } = await import("../src/rewards/fixtures.js");
+  const original = { ...stub.data };
+  const setStub = (patch) => Object.assign(stub.data, original, patch);
+  const LATER = () => Date.now() + handlers.PROGRESS_CHECK_INTERVAL_MS + 1000;
+  let n = 0;
+  const newUser = async (data = { authenticated: true }) => {
+    const phone = `+23480000${String(++n).padStart(5, "0")}`;
+    await updateSession(phone, { data });
+    return phone;
+  };
+  const check = (phone, r, now) =>
+    handlers.afterUserMessage({ phone, phone_number_id: "1", sendWhatsApp: r.deps.sendWhatsApp, now });
+
+  process.env.REWARDS_STUB = "true";
+
+  await test("after-message: off → nothing", async () => {
+    delete process.env.REWARDS_ENABLED;
+    const r = recorder();
+    await check(await newUser(), r);
+    process.env.REWARDS_ENABLED = "true";
+    assert(r.calls.length === 0, "sent while off");
+  });
+
+  await test("after-message: signed out or mid-flow → nothing", async () => {
+    setStub({});
+    const r = recorder();
+    await check(await newUser({ authenticated: false }), r);
+    await check(await newUser({ authenticated: true, pendingDeposit: true }), r);
+    assert(r.calls.length === 0, JSON.stringify(r.calls));
+  });
+
+  await test("after-message: shows progress, then only when it changes", async () => {
+    setStub({ progressPct: 40 });
+    const r = recorder();
+    const phone = await newUser();
+    await check(phone, r);                 // first time, 40% → shown
+    await check(phone, r);                 // within the interval → no call, nothing
+    await check(phone, r, LATER());        // same 40% → nothing
+    setStub({ progressPct: 60, cumulativeUsd: 6, amountLeftUsd: 4 });
+    await check(phone, r, LATER());        // moved to 60% → shown
+    assert(r.calls.length === 2, `expected 2, got ${r.calls.length}`);
+    assert(bodyOf(r.calls[0][1]).includes("40%"), bodyOf(r.calls[0][1]));
+    assert(bodyOf(r.calls[1][1]).includes("🟩🟩🟩🟩🟩🟩⬜⬜⬜⬜ 60%"), bodyOf(r.calls[1][1]));
+  });
+
+  await test("after-message: 0% on first check → nothing", async () => {
+    setStub({ progressPct: 0, cumulativeUsd: 0, amountLeftUsd: 10 });
+    const r = recorder();
+    await check(await newUser(), r);
+    assert(r.calls.length === 0, "sent at 0%");
+  });
+
+  await test("after-message: no repeat after the deposit hook or the card", async () => {
+    setStub({ progressPct: 70 });
+    const r = recorder();
+    const phone = await newUser();
+    await handlers.afterDepositConfirmed({ phone, phone_number_id: "1", sendWhatsApp: r.deps.sendWhatsApp });
+    await check(phone, r, LATER());
+    const phone2 = await newUser();
+    await handlers.handleRewardsAction({ actionId: "REWARDS_VIEW", phone: phone2, phone_number_id: "1", deps: r.deps });
+    await check(phone2, r, LATER());
+    assert(r.calls.length === 2, `expected deposit update + card only, got ${r.calls.length}`);
+  });
+
+  await test("after-message: unlock once, then no more checks", async () => {
+    setStub({ status: "COMPLETED", progressPct: 100 });
+    const r = recorder();
+    const phone = await newUser();
+    await check(phone, r);
+    await check(phone, r, LATER());
+    assert(r.calls.length === 1 && bodyOf(r.calls[0][1]).includes("unlocked"), JSON.stringify(r.calls));
+    assert((await getSession(phone)).data.rewards.noReward === true, "kept checking");
+  });
+
+  await test("after-message: no reward (not enrolled / expired / paid) → silent, stops checking", async () => {
+    for (const patch of [{ enrolled: false }, { status: "EXPIRED" }, { status: "PAID" }]) {
+      setStub(patch);
+      const r = recorder();
+      const phone = await newUser();
+      await check(phone, r);
+      assert(r.calls.length === 0, `sent for ${JSON.stringify(patch)}`);
+      assert((await getSession(phone)).data.rewards.noReward === true, `kept checking for ${JSON.stringify(patch)}`);
+    }
+  });
+
+  await test("after-message: API down → silent, waits before retrying", async () => {
+    delete process.env.REWARDS_STUB;
+    const r = recorder();
+    const phone = await newUser();
+    await runWithUserContext(phone, () => check(phone, r));
+    process.env.REWARDS_STUB = "true";
+    const state = (await getSession(phone)).data.rewards;
+    assert(r.calls.length === 0, "sent");
+    assert(state.lastCheckedAt && !state.noReward, JSON.stringify(state));
+  });
+
+  Object.assign(stub.data, original);
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

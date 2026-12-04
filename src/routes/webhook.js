@@ -88,10 +88,12 @@ import {
   afterKycVerified,
   afterSignup,
   afterDepositConfirmed,
+  afterUserMessage,
   handleRewardsAction,
   maybeHandleRewardsText,
   rewardsMenuRows,
 } from "../rewards/rewards.handlers.js";
+import { rewardsEnabled } from "../rewards/config.js";
 const router = express.Router();
 
 // Environment configuration (Replace with environment variables in production)
@@ -3333,6 +3335,23 @@ router.post("/callback", async (req, res) => {
               // await triggerFlow(from, phone_number_id);
             }
           });
+
+          // Welcome reward progress, after the reply above has gone out.
+          // Deposits are announced by another service the bot never sees, so
+          // this is where new progress gets noticed. Own user context, token
+          // restored from the session. Off unless REWARDS_ENABLED=true;
+          // never throws.
+          if (rewardsEnabled()) {
+            try {
+              await runWithUserContext(from, async () => {
+                const latest = await getSession(from);
+                restoreCachedToken(latest.data);
+                await afterUserMessage({ phone: from, phone_number_id, sendWhatsApp });
+              });
+            } catch (err) {
+              console.error("[rewards] after-message check failed:", err?.message);
+            }
+          }
         }
       }
     }

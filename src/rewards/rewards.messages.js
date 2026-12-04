@@ -18,50 +18,73 @@ export const REWARD_IDS = {
 const DAY = 24 * 60 * 60 * 1000;
 const BAR_CELLS = 10;
 
+// No figure is ever rounded: in crypto every digit matters, and these are
+// amounts users may hold us to. Numbers are shown exactly as the backend sent
+// them, with thousands separators only. The only approximations are the
+// bar's squares and the whole days left, and both round DOWN so the bot never
+// shows more progress or more time than the user has.
+
+/** Exact, with comma separators: 1234567.891 → "1,234,567.891". */
+export function formatExact(n) {
+  return Number(n).toLocaleString("en-US", { maximumFractionDigits: 20 });
+}
+
 export function formatNgn(n) {
-  return `₦${Number(n).toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
+  return `₦${formatExact(n)}`;
 }
 
 export function formatUsd(n) {
-  return `$${Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  return `$${formatExact(n)}`;
 }
 
+/** "2 Jan 2027", in Lagos time. */
 export function formatDate(d) {
-  return d.toLocaleDateString("en-NG", {
+  return d.toLocaleDateString("en-GB", {
     day: "numeric",
     month: "short",
+    year: "numeric",
     timeZone: "Africa/Lagos",
   });
 }
 
-/** Whole days left, rounded up; 0 once expired. */
+/** Whole days left, rounded DOWN; 0 on the last day and once expired. */
 export function daysLeft(expiresAt, now = new Date()) {
   if (!expiresAt) return null;
-  return Math.max(0, Math.ceil((expiresAt - now) / DAY));
+  return Math.max(0, Math.floor((expiresAt - now) / DAY));
 }
 
-/** `🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%` from the server's progressPct; null if it sent none. */
+/**
+ * `🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 43.16%`. The percentage is the server's progressPct exactly;
+ * the squares round down, so the bar is only full at 100%. Null if the server
+ * sent no percentage.
+ */
 export function progressBar(progressPct) {
   if (progressPct === null || progressPct === undefined) return null;
-  const pct = Math.min(100, Math.max(0, Math.round(progressPct)));
-  const filled = Math.round((pct / 100) * BAR_CELLS);
-  return `${"🟩".repeat(filled)}${"⬜".repeat(BAR_CELLS - filled)} ${pct}%`;
+  const forBar = Math.min(100, Math.max(0, progressPct));
+  const filled = Math.floor((forBar / 100) * BAR_CELLS);
+  return `${"🟩".repeat(filled)}${"⬜".repeat(BAR_CELLS - filled)} ${formatExact(progressPct)}%`;
 }
 
 function target(pass) {
   return pass.targetUsd !== null ? formatUsd(pass.targetUsd) : "the target amount";
 }
 
+/** "5 days" / "1 day" / "less than a day". */
+function daysText(days) {
+  if (days < 1) return "less than a day";
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
 function deadlineText(pass, now) {
   const days = daysLeft(pass.expiresAt, now);
   if (days === null) return "within 30 days";
-  return `within ${days} ${days === 1 ? "day" : "days"} (by ${formatDate(pass.expiresAt)})`;
+  return `within ${daysText(days)} (by ${formatDate(pass.expiresAt)})`;
 }
 
 function daysLeftLine(pass, now) {
   const days = daysLeft(pass.expiresAt, now);
   if (days === null) return null;
-  return `⏳ ${days} ${days === 1 ? "day" : "days"} left (ends ${formatDate(pass.expiresAt)})`;
+  return `⏳ ${daysText(days)} left (ends ${formatDate(pass.expiresAt)})`;
 }
 
 function button(id, title) {
