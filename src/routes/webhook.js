@@ -84,6 +84,16 @@ import { transcribeAudio } from "../services/transcription.service.js";
 import { normalizeSpokenText } from "../utils/spokenNumbers.js";
 import { chainLabel } from "../utils/chainNames.js";
 import { formatBalanceLines } from "../utils/balanceText.js";
+import {
+  afterKycVerified,
+  afterSignup,
+  afterDepositConfirmed,
+  afterUserMessage,
+  handleRewardsAction,
+  maybeHandleRewardsText,
+  rewardsMenuRows,
+} from "../rewards/rewards.handlers.js";
+import { rewardsEnabled } from "../rewards/config.js";
 const router = express.Router();
 
 // Environment configuration (Replace with environment variables in production)
@@ -766,6 +776,19 @@ router.post("/callback", async (req, res) => {
               const actionId = msg.interactive.list_reply.id;
 
               console.log("Menu selection:", actionId);
+
+              // Rewards rows (off unless REWARDS_ENABLED=true). Returns false
+              // for every other id, so existing rows are untouched.
+              if (
+                await handleRewardsAction({
+                  actionId,
+                  phone: from,
+                  phone_number_id,
+                  deps: { sendWhatsApp, sendMainMenu, startFlow },
+                })
+              ) {
+                return;
+              }
 
               // Withdraw coin + network picked from the fallback list.
               if (actionId.startsWith("WA|")) {
@@ -1661,6 +1684,18 @@ router.post("/callback", async (req, res) => {
             ) {
               const actionId = msg.interactive.button_reply.id;
 
+              // Rewards buttons (off unless REWARDS_ENABLED=true).
+              if (
+                await handleRewardsAction({
+                  actionId,
+                  phone: from,
+                  phone_number_id,
+                  deps: { sendWhatsApp, sendMainMenu, startFlow },
+                })
+              ) {
+                return;
+              }
+
               // "Have Paid" is sent as an interactive *button* (see the DEPOSIT
               // PIN handler), so it arrives here — it used to be handled only in
               // the list_reply block above, where it could never match, and the
@@ -1732,6 +1767,16 @@ router.post("/callback", async (req, res) => {
                 );
 
                 await sendMainMenu(from, phone_number_id);
+
+                // Welcome reward progress, after everything above so it can't
+                // delay it (off unless REWARDS_ENABLED=true; never throws).
+                if (confirmDeposit.success && depositStatus === "completed") {
+                  await afterDepositConfirmed({
+                    phone: from,
+                    phone_number_id,
+                    sendWhatsApp,
+                  });
+                }
                 return;
               }
 
@@ -2257,6 +2302,20 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
                 // Anything else: not a yes/no — interpret it normally.
+              }
+
+              // "my rewards" / "bonus" — only outside a flow, and only when
+              // no existing keyword matches (off unless REWARDS_ENABLED=true).
+              if (
+                !isInActiveFlow &&
+                (await maybeHandleRewardsText({
+                  text: rawText,
+                  phone: from,
+                  phone_number_id,
+                  deps: { sendWhatsApp, sendMainMenu, startFlow },
+                }))
+              ) {
+                return;
               }
 
               const decision = await resolveIntent({
@@ -3276,6 +3335,23 @@ router.post("/callback", async (req, res) => {
               // await triggerFlow(from, phone_number_id);
             }
           });
+
+          // Welcome reward progress, after the reply above has gone out.
+          // Deposits are announced by another service the bot never sees, so
+          // this is where new progress gets noticed. Own user context, token
+          // restored from the session. Off unless REWARDS_ENABLED=true;
+          // never throws.
+          if (rewardsEnabled()) {
+            try {
+              await runWithUserContext(from, async () => {
+                const latest = await getSession(from);
+                restoreCachedToken(latest.data);
+                await afterUserMessage({ phone: from, phone_number_id, sendWhatsApp });
+              });
+            } catch (err) {
+              console.error("[rewards] after-message check failed:", err?.message);
+            }
+          }
         }
       }
     }
@@ -3642,6 +3718,9 @@ async function processFlowCompletion(phone, phone_number_id, form) {
       phone_number_id,
     );
 
+    // 4b. WELCOME REWARD PASS (off unless REWARDS_ENABLED=true; never throws)
+    await afterSignup({ phone, phone_number_id, sendWhatsApp });
+
     // 5. OPEN THE KYC FORM
     const kycSent = await triggerKYCFlow(phone, phone_number_id);
     if (!kycSent) {
@@ -3968,6 +4047,8 @@ async function handleKycSubmission(phone, phone_number_id, form) {
       `Let's get started 🚀`,
     phone_number_id,
   );
+  // Welcome Pass nudge (off unless REWARDS_ENABLED=true; never throws)
+  await afterKycVerified({ phone, phone_number_id, sendWhatsApp });
   await sendMainMenu(phone, phone_number_id);
 }
 
@@ -5879,6 +5960,8 @@ async function sendMainMenu(to, phone_number_id) {
                   title: "Settings",
                   description: "Manage your account",
                 },
+                // Empty unless REWARDS_ENABLED=true.
+                ...rewardsMenuRows(),
               ],
             },
           ],
