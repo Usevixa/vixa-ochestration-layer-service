@@ -306,6 +306,17 @@ export function describeFlowState(sessionData) {
           "In the WITHDRAW flow. Waiting for the PIN that actually sends the money out.",
         rePrompt: "🔐 Enter your *4-digit PIN* to execute this withdrawal.",
       },
+      // Referral cash-out (referrals/referrals.handlers.js): same withdraw
+      // steps, but its PIN goes to POST /referrals/cashouts.
+      ENTER_REFERRAL_CASHOUT_PIN: {
+        expecting: "pin",
+        sealed: true,
+        committed: true,
+        pinContext: "REFERRAL_CASHOUT",
+        describe:
+          "In the referral CASH-OUT flow. Waiting for the PIN that submits the cash-out of referral earnings to the user's bank.",
+        rePrompt: "🔐 Enter your *4-digit PIN* to confirm this cash-out.",
+      },
     };
     return state({
       flow: "WITHDRAW",
@@ -427,6 +438,38 @@ export function describeFlowState(sessionData) {
     });
   }
 
+  // ── Refer & Earn (last: any other flow's state wins) ───────────
+  if (d.referrals?.step) {
+    const map = {
+      ASK_CODE: {
+        expecting: "selection",
+        describe:
+          "Just signed up. Asked whether a friend gave them a referral code (Yes / No). The identity verification (KYC) form follows.",
+        rePrompt: "🎁 Did a friend give you a referral code? Tap *Yes* or *No, skip* above.",
+      },
+      ENTER_CODE: {
+        expecting: "text",
+        describe: "In Refer & Earn. Waiting for the user to type a friend's referral code.",
+        rePrompt: "✍️ Type the referral code your friend gave you, or type *skip*.",
+      },
+      CHOOSE_AMOUNT: {
+        expecting: "selection",
+        describe:
+          "In the referral CASH-OUT flow. Waiting for the user to choose to cash out all their referral earnings or another amount.",
+        rePrompt: "💸 Tap *Cash out all* or *Other amount* above.",
+      },
+      ENTER_AMOUNT: {
+        expecting: "amount",
+        describe:
+          "In the referral CASH-OUT flow. Waiting for the amount in US dollars to cash out from referral earnings.",
+        rePrompt: "✍️ Type the amount in US dollars you want to cash out:",
+      },
+    };
+    if (map[d.referrals.step]) {
+      return state({ flow: "REFERRAL", step: d.referrals.step, ...map[d.referrals.step] });
+    }
+  }
+
   return { ...UNKNOWN_STATE };
 }
 
@@ -454,6 +497,7 @@ export function clearedFlowState(sessionData) {
     changePin: null,
     pendingSwitch: null,
     pendingVoiceAmount: null,
+    referrals: null,
   };
 }
 

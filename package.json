@@ -4,7 +4,7 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "npm run test:intent && npm run test:shape && npm run test:chains && npm run test:balance && npm run test:names && npm run test:assets && npm run test:withdraw-assets && npm run test:withdraw-quote && npm run test:quote-expiry && npm run test:security && npm run test:webhook && npm run test:token-isolation && npm run test:rewards",
+    "test": "npm run test:intent && npm run test:shape && npm run test:chains && npm run test:balance && npm run test:names && npm run test:assets && npm run test:withdraw-assets && npm run test:withdraw-quote && npm run test:quote-expiry && npm run test:security && npm run test:webhook && npm run test:token-isolation && npm run test:rewards && npm run test:referrals",
     "test:intent": "node tests/intent.unit.mjs",
     "test:shape": "node tests/apiShape.unit.mjs",
     "test:balance": "node tests/balanceText.unit.mjs",
@@ -18,6 +18,7 @@
     "test:webhook": "node -r dotenv/config tests/webhook.integration.mjs",
     "test:token-isolation": "node -r dotenv/config tests/tokenIsolation.integration.mjs",
     "test:rewards": "node tests/rewards.unit.mjs",
+    "test:referrals": "node tests/referrals.unit.mjs",
     "dev": "nodemon src/index.js",
     "start": "node -r dotenv/config src/index.js"
   },
