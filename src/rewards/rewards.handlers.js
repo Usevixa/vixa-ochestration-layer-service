@@ -23,6 +23,7 @@ import {
   welcomePassMessage,
 } from "./rewards.messages.js";
 import { isRewardsRequest } from "./rewardsIntent.js";
+import { referralsButton } from "../referrals/referrals.handlers.js";
 
 const OUR_IDS = new Set(Object.values(REWARD_IDS));
 
@@ -68,6 +69,23 @@ async function rememberSeen(phone, pass) {
   await writeRewardsState(phone, patch);
 }
 
+/**
+ * Add a "Refer & Earn" button to the rewards card when referrals are on and
+ * WhatsApp's three-button limit leaves room. Put before "Main menu".
+ */
+function withReferralButton(card) {
+  const extra = referralsButton();
+  const buttons = card?.interactive?.action?.buttons;
+  if (!extra || !Array.isArray(buttons) || buttons.length >= 3) return card;
+  const at = buttons.findIndex((b) => b.reply?.id === REWARD_IDS.MENU);
+  const next = [...buttons];
+  next.splice(at === -1 ? next.length : at, 0, extra);
+  return {
+    ...card,
+    interactive: { ...card.interactive, action: { ...card.interactive.action, buttons: next } },
+  };
+}
+
 /** Extra main-menu rows; empty when rewards are off. */
 export function rewardsMenuRows() {
   return rewardsEnabled() ? [REWARDS_MENU_ROW] : [];
@@ -80,7 +98,7 @@ async function showRewardsCard(phone, phone_number_id, deps) {
     await deps.sendMainMenu(phone, phone_number_id);
     return;
   }
-  await deps.sendWhatsApp(phone, rewardsCard(pass), phone_number_id);
+  await deps.sendWhatsApp(phone, withReferralButton(rewardsCard(pass)), phone_number_id);
   await rememberSeen(phone, pass);
 }
 

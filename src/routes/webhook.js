@@ -94,6 +94,17 @@ import {
   rewardsMenuRows,
 } from "../rewards/rewards.handlers.js";
 import { rewardsEnabled } from "../rewards/config.js";
+import {
+  CASHOUT_PIN_CONTEXT,
+  askReferralCodeAfterSignup,
+  confirmReferralCashout,
+  continueReferralCashout,
+  handleReferralAction,
+  maybeHandleReferralStepText,
+  maybeHandleReferralText,
+  referralsMenuRows,
+  submitReferralCashout,
+} from "../referrals/referrals.handlers.js";
 const router = express.Router();
 
 // Environment configuration (Replace with environment variables in production)
@@ -785,6 +796,19 @@ router.post("/callback", async (req, res) => {
                   phone: from,
                   phone_number_id,
                   deps: { sendWhatsApp, sendMainMenu, startFlow },
+                })
+              ) {
+                return;
+              }
+
+              // Refer & Earn rows (off unless REFERRALS_ENABLED=true). Returns
+              // false for every other id.
+              if (
+                await handleReferralAction({
+                  actionId,
+                  phone: from,
+                  phone_number_id,
+                  deps: referralDeps(),
                 })
               ) {
                 return;
@@ -1696,6 +1720,18 @@ router.post("/callback", async (req, res) => {
                 return;
               }
 
+              // Refer & Earn buttons (off unless REFERRALS_ENABLED=true).
+              if (
+                await handleReferralAction({
+                  actionId,
+                  phone: from,
+                  phone_number_id,
+                  deps: referralDeps(),
+                })
+              ) {
+                return;
+              }
+
               // "Have Paid" is sent as an interactive *button* (see the DEPOSIT
               // PIN handler), so it arrives here — it used to be handled only in
               // the list_reply block above, where it could never match, and the
@@ -2050,6 +2086,17 @@ router.post("/callback", async (req, res) => {
                 actionId === "ACCOUNT_CONFIRM_YES" ||
                 actionId === "REQUOTE_CONFIRM_YES"
               ) {
+                // Referral cash-out: no quote to refresh, straight to the PIN.
+                if (
+                  await confirmReferralCashout({
+                    phone: from,
+                    phone_number_id,
+                    deps: referralDeps(),
+                  })
+                ) {
+                  return;
+                }
+
                 const w = session.data.withdraw || {};
                 if (isWithdrawalQuoteStale(w)) {
                   await requestWithdrawalQuote(from, phone_number_id, w.amount, {
@@ -2302,6 +2349,34 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
                 // Anything else: not a yes/no — interpret it normally.
+              }
+
+              // A referral step waiting for typed text: the signup "got a
+              // code?" question, a friend's code, or a cash-out amount. Does
+              // nothing unless such a step is the user's current state.
+              if (
+                await maybeHandleReferralStepText({
+                  text: rawText,
+                  phone: from,
+                  phone_number_id,
+                  deps: referralDeps(),
+                })
+              ) {
+                return;
+              }
+
+              // "referral" / "my code" — only outside a flow, and only when no
+              // existing keyword matches (off unless REFERRALS_ENABLED=true).
+              if (
+                !isInActiveFlow &&
+                (await maybeHandleReferralText({
+                  text: rawText,
+                  phone: from,
+                  phone_number_id,
+                  deps: referralDeps(),
+                }))
+              ) {
+                return;
               }
 
               // "my rewards" / "bonus" — only outside a flow, and only when
@@ -3721,6 +3796,12 @@ async function processFlowCompletion(phone, phone_number_id, form) {
     // 4b. WELCOME REWARD PASS (off unless REWARDS_ENABLED=true; never throws)
     await afterSignup({ phone, phone_number_id, sendWhatsApp });
 
+    // 4c. "GOT A REFERRAL CODE?" (off unless REFERRALS_ENABLED=true; never
+    //     throws). When it is asked, the answer opens the KYC form instead.
+    if (await askReferralCodeAfterSignup({ phone, phone_number_id, sendWhatsApp })) {
+      return;
+    }
+
     // 5. OPEN THE KYC FORM
     const kycSent = await triggerKYCFlow(phone, phone_number_id);
     if (!kycSent) {
@@ -4813,6 +4894,19 @@ async function handlePinFlowSubmission({
       break;
     }
 
+    // ─────────────────────────────────────────────
+    // REFERRAL CASH-OUT — PIN submits POST /referrals/cashouts
+    // ─────────────────────────────────────────────
+    case CASHOUT_PIN_CONTEXT: {
+      await submitReferralCashout({
+        phone,
+        phone_number_id,
+        pin,
+        deps: referralDeps(),
+      });
+      break;
+    }
+
     default: {
       console.warn("Unknown pinContext:", pinContext);
       await sendWhatsApp(
@@ -5901,6 +5995,22 @@ async function routeToFlow(flow, from, phone_number_id, sessionData) {
   }
 }
 
+/**
+ * What the referral module may call back into. Passed in rather than imported
+ * so referrals/ never reaches into this router.
+ */
+function referralDeps() {
+  return {
+    sendWhatsApp,
+    sendMainMenu,
+    startFlow,
+    triggerKYCFlow,
+    triggerPinFlow,
+    triggerBankSelectionFlow,
+    sendPaginatedBanksMenu,
+  };
+}
+
 async function sendMainMenu(to, phone_number_id) {
   await sendWhatsApp(
     to,
@@ -5962,6 +6072,8 @@ async function sendMainMenu(to, phone_number_id) {
                 },
                 // Empty unless REWARDS_ENABLED=true.
                 ...rewardsMenuRows(),
+                // Empty unless REFERRALS_ENABLED=true.
+                ...referralsMenuRows(),
               ],
             },
           ],
@@ -6494,6 +6606,13 @@ async function withFlowUserToken(phone, fn) {
  * withdrawal is never stuck.
  */
 async function startWithdrawAssetSelection(to, phone_number_id) {
+  // A referral cash-out has no coin or quote: straight to the bank list.
+  if (
+    await continueReferralCashout({ phone: to, phone_number_id, deps: referralDeps() })
+  ) {
+    return;
+  }
+
   const res = await getWithdrawalAssets();
   if (res.success && !res.assets.length) {
     await sendWhatsApp(to, "⚠️ You have no balances to withdraw.", phone_number_id);
