@@ -20,9 +20,18 @@ import {
   withName,
 } from "../services/user.service.js";
 import {
-  depositCrypto,
+  quoteDeposit,
+  authorizeDeposit,
   getDepositAssets,
 } from "../services/deposit.service.js";
+import {
+  buildDepositQuoteText,
+  classifyAuthorizeError,
+  depositErrorMessage,
+  lagosTime,
+  utcIso,
+  youReceive,
+} from "../utils/depositQuote.js";
 import { randomUUID } from "node:crypto";
 import { fetchWalletBalances } from "../services/wallet.service.js";
 import { fetchReceiveWallets } from "../services/recieve.service.js";
@@ -63,7 +72,6 @@ import {
   executeSendCrypto,
 } from "../services/send.service.js";
 
-import { convertRate } from "../services/rates.service.js";
 import {
   requestChangePinOtp,
   changePinRequest,
@@ -128,6 +136,9 @@ const ITEM_SELECTION_FLOW_ID = process.env.ITEM_SELECTION_FLOW_ID;
 const DEPOSIT_ASSET_FLOW_ID = process.env.DEPOSIT_ASSET_FLOW_ID;
 const WITHDRAW_ASSET_FLOW_ID = process.env.WITHDRAW_ASSET_FLOW_ID;
 const KYC_FLOW_ID = process.env.KYC_FLOW_ID;
+// The deposit channel. Fixed for now: the customer doesn't pick one.
+const DEPOSIT_CHANNEL_ID =
+  process.env.DEPOSIT_CHANNEL_ID || "9ae16e52-d562-4d8c-85ec-252ad247d0af";
 
 function formatDobToISO(dob) {
   if (!dob) return null;
@@ -708,6 +719,8 @@ router.post("/callback", async (req, res) => {
                         pendingDeposit: false,
                         awaitingDepositConfirmation: false,
                         awaitingDepositPin: false,
+                        awaitingDepositQuoteConfirm: false,
+                        depositQuote: null,
                         swap: null,
                         send: null,
                         withdraw: null,
@@ -739,6 +752,8 @@ router.post("/callback", async (req, res) => {
                       pendingDeposit: false,
                       awaitingDepositConfirmation: false,
                       awaitingDepositPin: false,
+                      awaitingDepositQuoteConfirm: false,
+                      depositQuote: null,
                       swap: null,
                       send: null,
                       withdraw: null,
@@ -1732,6 +1747,52 @@ router.post("/callback", async (req, res) => {
                 return;
               }
 
+              // Deposit quote card: Continue asks for the PIN, unless the quote
+              // has expired (or nearly), in which case a fresh one is shown.
+              if (actionId === "DEPOSIT_QUOTE_CONTINUE") {
+                const quote = session.data?.depositQuote;
+                if (!session.data?.awaitingDepositQuoteConfirm || !quote?.intentId) {
+                  await sendWhatsApp(
+                    from,
+                    "⚠️ That quote is no longer available. Please start the deposit again.",
+                    phone_number_id,
+                  );
+                  await sendMainMenu(from, phone_number_id);
+                  return;
+                }
+                if (isQuoteStale(quote.expiresAt, quote.fetchedAt)) {
+                  await requestDepositQuote(from, phone_number_id, quote.amount, {
+                    refresh: true,
+                  });
+                  return;
+                }
+                await updateSession(from, {
+                  data: {
+                    ...session.data,
+                    awaitingDepositQuoteConfirm: false,
+                    awaitingDepositPin: true,
+                  },
+                });
+                await triggerPinFlow(from, phone_number_id, "DEPOSIT");
+                return;
+              }
+
+              if (actionId === "DEPOSIT_QUOTE_CANCEL") {
+                // Nothing to undo: an unused quote expires on its own.
+                await updateSession(from, {
+                  data: {
+                    ...session.data,
+                    pendingDeposit: false,
+                    awaitingDepositQuoteConfirm: false,
+                    awaitingDepositPin: false,
+                    depositQuote: null,
+                  },
+                });
+                await sendWhatsApp(from, "❌ Deposit cancelled.", phone_number_id);
+                await sendMainMenu(from, phone_number_id);
+                return;
+              }
+
               // "Have Paid" is sent as an interactive *button* (see the DEPOSIT
               // PIN handler), so it arrives here — it used to be handled only in
               // the list_reply block above, where it could never match, and the
@@ -2549,8 +2610,12 @@ router.post("/callback", async (req, res) => {
                 msg.text.body = decision.value;
               }
 
-              if (session.data?.pendingDeposit) {
-                // Treat text as deposit amount
+              // Deposit amount: asked after coin + network, and accepted again
+              // while a quote card is showing (a new amount = a new quote).
+              if (
+                session.data?.pendingDeposit ||
+                session.data?.awaitingDepositQuoteConfirm
+              ) {
                 const amountNgn = parseFloat(msg.text?.body?.trim());
 
                 if (isNaN(amountNgn) || amountNgn <= 0) {
@@ -2562,38 +2627,7 @@ router.post("/callback", async (req, res) => {
                   return;
                 }
 
-                const rateRes = await convertRate({
-                  fromCurrency: session.data.depositCurrency || "NGN",
-                  toCurrency: session.data.depositCoin || "USDT",
-                  amount: amountNgn,
-                  direction: 0,
-                });
-
-                if (!rateRes.success || !rateRes.data?.success || !rateRes.data?.data) {
-                  await sendWhatsApp(
-                    from,
-                    "⚠️ Unable to retrieve exchange rates at the moment. Please try again shortly.",
-                    phone_number_id,
-                  );
-                  return;
-                }
-
-                await sendWhatsApp(
-                  from,
-                  buildDepositEstimateText(rateRes.data.data, amountNgn),
-                  phone_number_id,
-                );
-
-                await updateSession(from, {
-                  data: {
-                    ...session.data,
-                    pendingDeposit: false,
-                    awaitingDepositPin: true,
-                    depositAmount: amountNgn,
-                  },
-                });
-
-                await triggerPinFlow(from, phone_number_id, "DEPOSIT");
+                await requestDepositQuote(from, phone_number_id, amountNgn);
                 return;
               }
 
@@ -4396,37 +4430,80 @@ async function handlePinFlowSubmission({
     // DEPOSIT — PIN to confirm deposit amount
     // ─────────────────────────────────────────────
     case "DEPOSIT": {
-      console.log(
-        session.data.depositCurrency,
-        session.data.depositAmount,
-        "9ae16e52-d562-4d8c-85ec-252ad247d0af",
-        session.data.depositCoin,
-        "CORR-${Date.now()",
-        "IDEMPOTENCY-${Date.now()",
-      );
-      const depositResult = await depositCrypto({
-        currency: session.data.depositCurrency,
-        amountLocal: session.data.depositAmount,
-        channelId: "9ae16e52-d562-4d8c-85ec-252ad247d0af",
-        coin: session.data.depositCoin,
-        chain: session.data.depositChain,
-        correlationId: `CORR-${Date.now()}`,
-        idempotencyKey: `IDEMPOTENCY-${Date.now()}`,
-        pin,
-      });
-
-      console.log(depositResult, "depositResult from PIN flow");
-
-      if (!depositResult.success) {
-        const rawError = depositResult.error?.message || "Unknown server error";
-        const friendly = await humanizeError(rawError, "confirm deposit");
-        await sendWhatsApp(phone, friendly, phone_number_id);
-
+      // Step 2 of quote-before-PIN: the PIN goes to /authorize (never to
+      // /initiate), which releases the bank details for the quoted deposit.
+      const quote = session.data.depositQuote || {};
+      if (!quote.intentId) {
         await updateSession(phone, {
           data: {
             ...session.data,
             awaitingDepositPin: false,
+            awaitingDepositQuoteConfirm: false,
             pendingDeposit: true,
+          },
+        });
+        await sendWhatsApp(
+          phone,
+          "⚠️ That quote is no longer available.\n\n💰 Please enter the amount in NGN you'd like to deposit:",
+          phone_number_id,
+        );
+        return;
+      }
+
+      const depositResult = await authorizeDeposit({
+        intentId: quote.intentId,
+        pin,
+      });
+
+      if (!depositResult.success) {
+        const kind = classifyAuthorizeError(
+          depositResult.status,
+          depositResult.error,
+        );
+
+        // Wrong or badly formatted PIN: same quote, PIN again.
+        if (kind === "pin") {
+          await sendWhatsApp(
+            phone,
+            "❌ Incorrect PIN. Please try again.",
+            phone_number_id,
+          );
+          await triggerPinFlow(phone, phone_number_id, "DEPOSIT");
+          return;
+        }
+
+        // Quote expired (or the deposit failed): same coin, network and
+        // amount, a new quote with a new key, confirmed again.
+        if (kind === "expired") {
+          await requestDepositQuote(phone, phone_number_id, quote.amount, {
+            refresh: true,
+          });
+          return;
+        }
+
+        // Not this customer's deposit: start again from the coin picker.
+        if (kind === "notFound") {
+          await sendWhatsApp(
+            phone,
+            "⚠️ We couldn't find that deposit. Let's start again.",
+            phone_number_id,
+          );
+          await startDeposit(phone, phone_number_id);
+          return;
+        }
+
+        await sendWhatsApp(
+          phone,
+          `⚠️ ${depositErrorMessage(depositResult.error)}`,
+          phone_number_id,
+        );
+        await updateSession(phone, {
+          data: {
+            ...session.data,
+            awaitingDepositPin: false,
+            awaitingDepositQuoteConfirm: false,
+            pendingDeposit: true,
+            depositQuote: null,
           },
         });
         await sendWhatsApp(
@@ -4437,17 +4514,19 @@ async function handlePinFlowSubmission({
         return;
       }
 
-      const depositData = depositResult.data.data;
-      const expiryDate = new Date(depositData.expiresAtUtc);
-      const formattedExpiry = expiryDate.toLocaleTimeString("en-NG", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: true,
-        timeZone: "Africa/Lagos",
-      });
-      const formattedAmount =
-        depositData.amountToPayLocal?.toLocaleString("en-NG");
+      const depositData = depositResult.data?.data || {};
+      const formattedExpiry = lagosTime(depositData.expiresAtUtc);
+      const formattedAmount = Number(
+        depositData.amountToPayLocal ?? quote.amount,
+      ).toLocaleString("en-NG");
       const accNo = depositData.accountNumber;
+      const receive = youReceive(depositData);
+      const receiveCoin =
+        depositData.coin || depositData.feeBreakdown?.coin || session.data.depositCoin || "";
+      const receiveLine =
+        receive !== undefined && receive !== null
+          ? `🪙 *You will receive:* ${Number(receive).toLocaleString("en-US", { maximumFractionDigits: 8 })} ${receiveCoin}\n`
+          : "";
 
       await sendWhatsApp(
         phone,
@@ -4456,7 +4535,7 @@ async function handlePinFlowSubmission({
           interactive: {
             type: "button",
             body: {
-              text: `✅ *Deposit Initiated*\n\nPlease make a transfer using the details below:\n💰 *Amount:* ₦${formattedAmount}\n🏦 *Bank Name:* ${depositData.bankName}\n👤 *Account Name:* ${depositData.accountName}\n🔢 *Account Number:* \`${accNo}\`\n🧾 *Reference:* ${depositData.reference}\n⏳ *Expires At:* ${formattedExpiry}\n\nOnce you've completed the transfer, tap *Confirm Payment* below.`,
+              text: `✅ *Deposit Initiated*\n\nPlease make a transfer using the details below:\n💰 *Amount:* ₦${formattedAmount}\n🏦 *Bank Name:* ${depositData.bankName}\n👤 *Account Name:* ${depositData.accountName}\n🔢 *Account Number:* \`${accNo}\`\n🧾 *Reference:* ${depositData.reference}\n${receiveLine}⏳ *Expires At:* ${formattedExpiry}\n\nOnce you've completed the transfer, tap *Confirm Payment* below.`,
             },
             action: {
               buttons: [
@@ -4474,25 +4553,17 @@ async function handlePinFlowSubmission({
         phone_number_id,
       );
 
-      // The create-deposit response may carry the deposit ID as `id` or as
-      // `intentId` (per backend). Use whichever is present — confirmPayment()
-      // needs it when the user taps "Have Paid".
-      const depositId =
-        depositData.id ?? depositData.intentId ?? depositData.depositId ?? null;
-
-      if (!depositId) {
-        // Field NAMES only — shows where the ID actually is if this ever fires.
-        console.error(
-          "DEPOSIT: no id/intentId in create-deposit response. Keys:",
-          Object.keys(depositData || {}).join(", "),
-        );
-      }
+      // confirmPayment() needs this when the user taps "Have Paid". It is the
+      // quote's intentId; the authorize response repeats it.
+      const depositId = depositData.intentId ?? quote.intentId;
 
       await updateSession(phone, {
         data: {
           ...session.data,
           pendingDeposit: false,
           awaitingDepositPin: false,
+          awaitingDepositQuoteConfirm: false,
+          depositQuote: null,
           awaitingDepositConfirmation: true,
           depositReference: depositData.reference,
           depositId,
@@ -5377,47 +5448,6 @@ async function sendPaginatedCountriesMenu(
 }
 
 /**
- * Rate message for POST /rates/convert (direction 0). Response `data`:
- *   { fromCurrency, toCurrency, inputAmount, outputAmount, rateUsed, fee,
- *     feePercentage, direction, rateTimestamp, expiresInSeconds }
- * Only an estimate — the deposit itself quotes the final amount.
- * Any field that's missing drops its line instead of printing "undefined".
- */
-function buildDepositEstimateText(c = {}, amountEntered) {
-  const has = (v) => v !== undefined && v !== null && v !== "";
-  // The API answers with "NAIRA"; show it as NGN (₦).
-  let from = (c.fromCurrency || "NGN").toUpperCase();
-  if (from === "NAIRA") from = "NGN";
-  const to = (c.toCurrency || "USDT").toUpperCase();
-  const fiat = (v, opts) => {
-    const n = Number(v).toLocaleString("en-NG", opts);
-    return from === "NGN" ? `₦${n}` : `${n} ${from}`;
-  };
-  const paid = has(c.inputAmount) ? c.inputAmount : amountEntered;
-
-  const lines = [];
-  if (has(paid)) lines.push(`You pay: ${fiat(paid, { maximumFractionDigits: 2 })}`);
-  if (has(c.outputAmount)) lines.push(`You'll receive: ≈ ${c.outputAmount} ${to}`);
-  if (has(c.fee)) lines.push(`Fee: ${c.fee} ${to}`);
-  if (Number(c.rateUsed) > 0) {
-    lines.push(`Rate: 1 ${to} ≈ ${fiat(1 / Number(c.rateUsed), { maximumFractionDigits: 0 })}`);
-  }
-
-  let text = `💱 *Deposit Estimate*\n\n${lines.join("\n") || "Here's your estimate."}`;
-  if (has(c.rateTimestamp)) {
-    const at = new Date(c.rateTimestamp);
-    if (!isNaN(at)) {
-      text += `\n\n🕒 Rate as of: ${at.toLocaleString("en-NG", {
-        dateStyle: "medium",
-        timeStyle: "short",
-        timeZone: "Africa/Lagos",
-      })}`;
-    }
-  }
-  return text;
-}
-
-/**
  * Address message for GET /crypto/receive items:
  *   { coin, network, address, memo, txUrlPrefix }
  * The memo line only appears when the network needs one — sending without
@@ -5560,6 +5590,91 @@ async function requestWithdrawalQuote(to, phone_number_id, amount, { refresh = f
               ? { type: "reply", reply: { id: "REQUOTE_CONFIRM_YES", title: "Yes, Withdraw" } }
               : { type: "reply", reply: { id: "QUOTE_CONFIRM_YES", title: "Yes, Proceed" } },
             { type: "reply", reply: { id: "WITHDRAW_CANCEL", title: "Cancel" } },
+          ],
+        },
+      },
+    },
+    phone_number_id,
+  );
+}
+
+/**
+ * Step 1 of quote-before-PIN: POST /deposit/initiate WITHOUT a PIN for the
+ * coin + network in the session and `amount` (NGN), then show the quote
+ * card with Continue / Cancel. The quote is YellowCard's real figure after
+ * every fee; it is what the customer is credited.
+ *
+ * Every call is a new quote: a new idempotency key and a new intentId (a
+ * new amount, or after an expired quote). Unused quotes expire on their own.
+ *
+ * refresh: the old quote expired (caught on Continue or by authorize). The
+ * new quote is shown as "updated".
+ */
+async function requestDepositQuote(to, phone_number_id, amount, { refresh = false } = {}) {
+  const session = await getSession(to);
+  const d = session.data || {};
+
+  const res = await quoteDeposit({
+    currency: d.depositCurrency || "NGN",
+    amountLocal: amount,
+    channelId: DEPOSIT_CHANNEL_ID,
+    coin: d.depositCoin,
+    chain: d.depositChain,
+    idempotencyKey: randomUUID(),
+  });
+
+  const q = res.success ? res.data?.data : null;
+  if (!q?.intentId) {
+    if (res.success) {
+      console.error("requestDepositQuote: no intentId. Keys:", Object.keys(q || {}).join(", "));
+    }
+    // Back to the amount step so the customer can retry or change it.
+    await updateSession(to, {
+      data: {
+        ...d,
+        pendingDeposit: true,
+        awaitingDepositQuoteConfirm: false,
+        awaitingDepositPin: false,
+        depositQuote: null,
+      },
+    });
+    await sendWhatsApp(
+      to,
+      `⚠️ ${depositErrorMessage(res.error, "We couldn't get a quote for this deposit right now. Please try again.")}\n\n` +
+        "💰 Enter the amount in NGN to try again, or type *cancel*.",
+      phone_number_id,
+    );
+    return;
+  }
+
+  await updateSession(to, {
+    data: {
+      ...d,
+      pendingDeposit: false,
+      awaitingDepositPin: false,
+      awaitingDepositQuoteConfirm: true,
+      depositAmount: amount,
+      depositQuote: {
+        intentId: q.intentId,
+        amount,
+        expiresAt: utcIso(q.expiresAtUtc),
+        fetchedAt: Date.now(),
+      },
+    },
+  });
+
+  const text = buildDepositQuoteText(q);
+  await sendWhatsApp(
+    to,
+    {
+      type: "interactive",
+      interactive: {
+        type: "button",
+        body: { text: (refresh ? QUOTE_REFRESHED_PREFIX + text : text).substring(0, 1024) },
+        action: {
+          buttons: [
+            { type: "reply", reply: { id: "DEPOSIT_QUOTE_CONTINUE", title: "Continue" } },
+            { type: "reply", reply: { id: "DEPOSIT_QUOTE_CANCEL", title: "Cancel" } },
           ],
         },
       },
@@ -6469,6 +6584,8 @@ async function startDeposit(to, phone_number_id, sessionData) {
       phone_number_id,
       pendingDeposit: false,
       awaitingDepositPin: false,
+      awaitingDepositQuoteConfirm: false,
+      depositQuote: null,
       depositCoin: null,
       depositChain: null,
       depositCurrency: "NGN",
@@ -6910,6 +7027,8 @@ async function handleDepositAssetSelection({ phone, phone_number_id, coin, chain
       phone_number_id,
       pendingDeposit: true,
       awaitingDepositPin: false,
+      awaitingDepositQuoteConfirm: false,
+      depositQuote: null,
       depositCoin: coin,
       depositChain: chain,
       depositCurrency: "NGN",
