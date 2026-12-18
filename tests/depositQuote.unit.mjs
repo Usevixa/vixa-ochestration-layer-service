@@ -6,6 +6,7 @@ import {
   classifyAuthorizeError,
   depositErrorMessage,
   youReceive,
+  vixaFee,
 } from "../src/utils/depositQuote.js";
 
 let failed = 0;
@@ -24,6 +25,8 @@ const quote = {
   accountName: null,
   amountToPayLocal: 145000,
   localCurrency: "NGN",
+  quotedUnitPrice: 1517.52159667,
+  vixaFee: 0.94108661,
   estimatedNetCryptoAmount: 93.16757406,
   coin: "USDT",
   chain: "SOLANA",
@@ -49,26 +52,27 @@ check("bad → null", utcIso("soon") === null && utcIso(null) === null, "");
 check("03:15 UTC is 04:15 Lagos", /^04:15/.test(lagosTime("2026-12-17T03:15:00")), lagosTime("2026-12-17T03:15:00"));
 
 const card = buildDepositQuoteText(quote);
-check("you pay", card.includes("You pay: *₦145,000*"), card);
-check("rate", card.includes("Rate: 1 USD = ₦1,517.50"), card);
-check("service fee line", card.includes("YellowCard service fee: 0.48 USD (₦728.40)"), card);
-check("zero fee line kept", card.includes("YellowCard network fee: 0.00 USD (₦0.00)"), card);
-check("partner fee line", card.includes("YellowCard partner fee: 0.96 USD (₦1,456.80)"), card);
-check("vixa fee line", card.includes("VIXA deposit fee: 0.94108661 USDT (₦1,428.12)"), card);
-check("total fees", card.includes("Total fees: ₦3,613.32"), card);
-check("you will receive", card.includes("You will receive: *93.16757406 USDT*"), card);
-check("valid until in Lagos time", /Quote valid until: 04:15 .* \(Lagos time\)/i.test(card), card);
+check("exact simple layout",
+  card ===
+    "💱 *Deposit Quote*\n\nYou pay: ₦145,000\nYou'll receive: 93.16757406 USDT\nFee: 0.94108661 USDT\nRate: 1 USDT ≈ ₦1,518" +
+      `\n\n⏳ Quote valid until: ${lagosTime("2026-12-17T03:15:00")} (Lagos time)`,
+  card);
+check("valid until is 04:15 Lagos", /valid until: 04:15/i.test(card), card);
+check("YellowCard fees hidden", !/YellowCard|partner|network fee|service fee/i.test(card), card);
+check("no fee total", !/total/i.test(card), card);
 check("no bank details", !/bank|account|reference/i.test(card), card);
 
-// Fee lines are looped, not hard-coded: a fifth fee shows up.
-const extra = structuredClone(quote);
-extra.feeBreakdown.fees.push({ label: "New fee", amount: 0.1, currency: "USD", amountLocal: 151.75 });
-check("new fee line shown", buildDepositQuoteText(extra).includes("New fee: 0.10 USD (₦151.75)"), "");
+// Fee is the VIXA fee only: by code, else vixaFee.
+check("fee by code", JSON.stringify(vixaFee(quote)) === '{"amount":0.94108661,"currency":"USDT"}', vixaFee(quote));
+const noCode = { coin: "USDT", vixaFee: 0.5, feeBreakdown: { fees: [{ code: "PROVIDER_SERVICE", amount: 0.48, currency: "USD" }] } };
+check("fee falls back to vixaFee", JSON.stringify(vixaFee(noCode)) === '{"amount":0.5,"currency":"USDT"}', vixaFee(noCode));
+check("no fee → no Fee line", !/Fee:/.test(buildDepositQuoteText({ amountToPayLocal: 1, coin: "USDT" })), "");
 
 // Missing pieces drop their lines instead of printing "undefined".
 const thin = buildDepositQuoteText({ amountToPayLocal: 5000, estimatedNetCryptoAmount: 3.1, coin: "USDT" });
 check("thin quote has no undefined", !/undefined|NaN/.test(thin), thin);
-check("thin quote shows receive", thin.includes("You will receive: *3.10 USDT*"), thin);
+check("thin quote shows receive", thin.includes("You'll receive: 3.1 USDT"), thin);
+check("thin quote has no rate", !/Rate/.test(thin), thin);
 check("youReceive falls back to feeBreakdown", youReceive({ feeBreakdown: { youReceive: 7 } }) === 7, "");
 
 // Authorize refusals (backend guide, section 7).
