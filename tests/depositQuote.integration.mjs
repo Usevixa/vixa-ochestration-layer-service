@@ -15,7 +15,7 @@ const QUOTE = {
   data: {
     intentId: 116, reference: null, expiresAtUtc: "2099-12-17T03:15:00",
     bankName: null, accountNumber: null, accountName: null,
-    amountToPayLocal: 145000, localCurrency: "NGN",
+    amountToPayLocal: 145000, localCurrency: "NGN", quotedUnitPrice: 1517.52159667, vixaFee: 0.94108661,
     estimatedNetCryptoAmount: 93.16757406, coin: "USDT", chain: "SOLANA",
     feeBreakdown: {
       providerRate: 1517.5,
@@ -132,8 +132,9 @@ check("channel whatsapp, fixed channelId, coin + chain",
   JSON.stringify(init?.body));
 check("idempotencyKey is a GUID", UUID.test(init?.body.idempotencyKey || ""), init?.body.idempotencyKey);
 check("rates/convert not called", !r.calls.some((c) => c.url.includes("/rates/convert")), "");
-check("quote card shown", /Deposit Quote/.test(r.text) && /You will receive: \*93\.16757406 USDT\*/.test(r.text), r.text);
-check("quote card has fee lines", /YellowCard service fee: 0\.48 USD \(₦728\.40\)/.test(r.text) && /VIXA deposit fee/.test(r.text), r.text);
+check("quote card shown", /Deposit Quote/.test(r.text) && /You'll receive: 93\.16757406 USDT/.test(r.text), r.text);
+check("quote card: VIXA fee as Fee, rate, no YellowCard fees",
+  /Fee: 0\.94108661 USDT/.test(r.text) && /Rate: 1 USDT ≈ ₦1,518/.test(r.text) && !/YellowCard/.test(r.text), r.text);
 check("no bank details on quote", !/Account Number|Bank Name/.test(r.text), r.text);
 check("no PIN asked yet", !/PIN flow sent/.test(r.text), r.text);
 check("intentId kept", r.state.depositQuote?.intentId === 116 && r.state.awaitingDepositQuoteConfirm === true, JSON.stringify(r.state.depositQuote));

@@ -46,14 +46,6 @@ export function naira(v, { fixed = false } = {}) {
   })}`;
 }
 
-/** 0.48, 0.00, 0.94108661: at least two decimals, at most eight. */
-export function fiatOrCoin(v) {
-  return Number(v).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 8,
-  });
-}
-
 /** What the customer is credited: the API's figure, never recomputed. */
 export function youReceive(d = {}) {
   const fb = d.feeBreakdown || {};
@@ -61,37 +53,60 @@ export function youReceive(d = {}) {
 }
 
 /**
- * The quote card. Every figure comes from the response; fee lines loop over
- * feeBreakdown.fees (the list can change). Lines with no value are dropped
- * instead of printing "undefined".
+ * The VIXA fee only, as { amount, currency }. Read from feeBreakdown.fees by
+ * its code (VIXA_DEPOSIT), else from vixaFee in the coin. null when absent.
+ */
+export function vixaFee(d = {}) {
+  const fees = Array.isArray(d.feeBreakdown?.fees) ? d.feeBreakdown.fees : [];
+  const f = fees.find((x) => String(x?.code || "").toUpperCase() === "VIXA_DEPOSIT");
+  if (f && has(f.amount)) return { amount: f.amount, currency: f.currency || d.coin || "" };
+  if (has(d.vixaFee)) return { amount: d.vixaFee, currency: d.coin || d.feeBreakdown?.coin || "" };
+  return null;
+}
+
+/**
+ * The quote card, in the product's simple layout:
+ *
+ *   💱 *Deposit Quote*
+ *
+ *   You pay: ₦145,000
+ *   You'll receive: 93.16757406 USDT
+ *   Fee: 0.94108661 USDT
+ *   Rate: 1 USDT ≈ ₦1,518
+ *
+ *   ⏳ Quote valid until: 04:15 am (Lagos time)
+ *
+ * "Fee" is the VIXA fee only. YellowCard's fees and the fee total are left
+ * out for now (product decision); feeBreakdown still carries them. The
+ * rate is the quote's own quotedUnitPrice (naira per coin). Every figure
+ * comes from the response, and lines with no value are dropped.
  */
 export function buildDepositQuoteText(d = {}) {
-  const fb = d.feeBreakdown || {};
-  const coin = d.coin || fb.coin || "";
+  const coin = d.coin || d.feeBreakdown?.coin || "";
   const lines = [];
 
-  if (has(d.amountToPayLocal)) lines.push(`You pay: *${naira(d.amountToPayLocal)}*`);
-  if (has(fb.providerRate)) lines.push(`Rate: 1 USD = ${naira(fb.providerRate, { fixed: true })}`);
-
-  const fees = Array.isArray(fb.fees) ? fb.fees.filter((f) => f && f.label) : [];
-  if (fees.length) {
-    lines.push("", "*Fees*");
-    for (const f of fees) {
-      const amt = has(f.amount) ? `${fiatOrCoin(f.amount)} ${f.currency || ""}`.trim() : "";
-      const local = has(f.amountLocal) ? naira(f.amountLocal, { fixed: true }) : "";
-      const value = amt && local ? `${amt} (${local})` : amt || local;
-      if (value) lines.push(`${f.label}: ${value}`);
-    }
-  }
-  if (has(fb.totalFeesLocal)) lines.push(`Total fees: ${naira(fb.totalFeesLocal, { fixed: true })}`);
+  if (has(d.amountToPayLocal)) lines.push(`You pay: ${naira(d.amountToPayLocal)}`);
 
   const receive = youReceive(d);
-  if (has(receive)) lines.push("", `You will receive: *${fiatOrCoin(receive)} ${coin}*`.trim());
+  if (has(receive)) lines.push(`You'll receive: ${coinAmount(receive)} ${coin}`.trim());
 
+  const fee = vixaFee(d);
+  if (fee) lines.push(`Fee: ${coinAmount(fee.amount)} ${fee.currency}`.trim());
+
+  if (Number(d.quotedUnitPrice) > 0 && coin) {
+    const rate = Number(d.quotedUnitPrice).toLocaleString("en-US", { maximumFractionDigits: 0 });
+    lines.push(`Rate: 1 ${coin} ≈ ₦${rate}`);
+  }
+
+  let text = `💱 *Deposit Quote*\n\n${lines.join("\n") || "Your quote is ready."}`;
   const until = lagosTime(d.expiresAtUtc);
-  if (until) lines.push(`Quote valid until: ${until} (Lagos time)`);
+  if (until) text += `\n\n⏳ Quote valid until: ${until} (Lagos time)`;
+  return text;
+}
 
-  return `📊 *Deposit Quote*\n\n${lines.join("\n")}`;
+/** A coin amount as the API gives it: up to 8 decimals, no padding. */
+function coinAmount(v) {
+  return Number(v).toLocaleString("en-US", { maximumFractionDigits: 8 });
 }
 
 /** The backend's message from an error body, or "" for transport strings. */
