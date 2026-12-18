@@ -74,6 +74,20 @@ export function describeFlowState(sessionData) {
     });
   }
 
+  if (d.awaitingDepositQuoteConfirm) {
+    // A typed amount here is a new quote, so it still expects an amount.
+    return state({
+      flow: "DEPOSIT",
+      step: "AWAITING_QUOTE_CONFIRM",
+      expecting: "amount",
+      committed: true,
+      describe:
+        "In the DEPOSIT flow. A deposit quote (exact amount and fees) has been shown; we are waiting for the user to tap Continue or Cancel, or type a different NGN amount for a new quote.",
+      rePrompt:
+        "Please tap *Continue* or *Cancel* on the quote above, or type a different amount in NGN.",
+    });
+  }
+
   if (d.awaitingDepositPin) {
     return state({
       flow: "DEPOSIT",
@@ -83,7 +97,7 @@ export function describeFlowState(sessionData) {
       committed: true,
       pinContext: "DEPOSIT",
       describe:
-        "In the DEPOSIT flow. The rate has been shown and we are waiting for the 4-digit PIN that authorises the deposit.",
+        "In the DEPOSIT flow. The quote has been accepted and we are waiting for the 4-digit PIN that releases the bank details.",
       rePrompt: "🔐 Enter your *4-digit PIN* to confirm this deposit.",
     });
   }
@@ -487,6 +501,8 @@ export function clearedFlowState(sessionData) {
     pendingDeposit: false,
     awaitingDepositPin: false,
     awaitingDepositConfirmation: false,
+    awaitingDepositQuoteConfirm: false,
+    depositQuote: null,
     depositAmount: null,
     swap: null,
     send: null,
