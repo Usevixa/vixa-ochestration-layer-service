@@ -4,8 +4,9 @@ import { isQuoteExpiredError, isQuoteStale } from "./quoteExpiry.js";
 /**
  * Quote message for POST /withdrawal/quote. Response `data`:
  *   { quoteId, coin, chain, coinAmount, availableBalance, hasEnoughBalance,
- *     shortfall, usdtEquivalent, swapRate, networkFee, vixaFee, totalFees,
- *     finalUsdtAmount, rate, estimatedFiat, fiatCurrency, quoteExpiresAt }
+ *     shortfall, usdtEquivalent, swapRate, networkFee, vixaFee, providerFee,
+ *     providerFeeLocal, totalFees, finalUsdtAmount, rate, estimatedFiat,
+ *     fiatCurrency, quoteExpiresAt }
  * Older field names (totalDebit, expiresAt) are still read. Any missing field
  * drops its line instead of printing "undefined".
  */
@@ -32,13 +33,10 @@ export function buildWithdrawalQuoteText(q = {}, { network, ask = true } = {}) {
     lines.push(`Swapped to: ≈ ${crypto(q.usdtEquivalent)} USDT`);
   }
 
-  const fees = has(q.totalFees)
-    ? [Number(q.totalFees)]
-    : [q.vixaFee, q.networkFee].filter(has).map(Number);
-  if (fees.length) {
-    const feeCoin = has(q.totalFees) && has(q.usdtEquivalent) ? "USDT" : coin;
-    lines.push(`Fees: ${crypto(fees.reduce((a, b) => a + b, 0))} ${feeCoin}`.trim());
-  }
+  // A coin swapped to USDT first is charged its fees in USDT.
+  const feeCoin =
+    coin && coin.toUpperCase() !== "USDT" && has(q.usdtEquivalent) ? "USDT" : coin;
+  lines.push(...withdrawalFeeLines(q, feeCoin));
 
   if (has(q.estimatedFiat))
     lines.push(`You'll receive: ≈ ${money(q.estimatedFiat)} ${fiat}`.trim());
@@ -72,6 +70,46 @@ export function buildWithdrawalQuoteText(q = {}, { network, ask = true } = {}) {
 
   const tail = ask ? "\n\nDo you want to proceed?" : "";
   return `📊 *Withdrawal Quote*\n\n${lines.join("\n")}${tail}`;
+}
+
+/**
+ * One line per fee, then the total (API 2.2.2):
+ *   Network fee: 0.025322 USDT
+ *   VIXA fee: 0.03228115 USDT
+ *   YellowCard payout fee: 0.07 USDT (₦103.81)
+ *   Total fees: 0.12760315 USDT
+ * Used by the quote and by the "Withdrawal Submitted" receipt, so the two
+ * always match. totalFees is the backend's own figure; only when it is
+ * missing (the execute response) are the lines added up. Missing fees drop
+ * their line; the total is shown when there is more than one fee or only a
+ * total.
+ */
+export function withdrawalFeeLines(r = {}, feeCoin = "") {
+  const has = (v) => v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v));
+  const crypto = (v) => Number(Number(v).toFixed(8));
+  const amount = (v) => `${crypto(v)} ${feeCoin}`.trim();
+
+  const parts = [];
+  if (has(r.networkFee)) parts.push(["Network fee", r.networkFee]);
+  if (has(r.vixaFee)) parts.push(["VIXA fee", r.vixaFee]);
+  if (has(r.providerFee)) parts.push(["YellowCard payout fee", r.providerFee]);
+
+  const lines = parts.map(([label, v]) => {
+    const local =
+      label === "YellowCard payout fee" && has(r.providerFeeLocal)
+        ? ` (₦${Number(r.providerFeeLocal).toLocaleString("en-NG", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })})`
+        : "";
+    return `${label}: ${amount(v)}${local}`;
+  });
+
+  const total = has(r.totalFees)
+    ? Number(r.totalFees)
+    : parts.reduce((sum, [, v]) => sum + Number(v), 0);
+  if (has(r.totalFees) ? true : parts.length > 1) lines.push(`Total fees: ${amount(total)}`);
+  return lines;
 }
 
 export { isQuoteExpiredError };
