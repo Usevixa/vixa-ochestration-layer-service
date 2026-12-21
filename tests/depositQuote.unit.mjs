@@ -26,8 +26,8 @@ const quote = {
   amountToPayLocal: 145000,
   localCurrency: "NGN",
   quotedUnitPrice: 1517.52159667,
-  vixaFee: 0.94108661,
-  estimatedNetCryptoAmount: 93.16757406,
+  vixaFee: 0,
+  estimatedNetCryptoAmount: 94.10866067,
   coin: "USDT",
   chain: "SOLANA",
   feeBreakdown: {
@@ -35,11 +35,10 @@ const quote = {
     fees: [
       { code: "PROVIDER_SERVICE", label: "YellowCard service fee", amount: 0.48, currency: "USD", amountLocal: 728.4 },
       { code: "PROVIDER_NETWORK", label: "YellowCard network fee", amount: 0, currency: "USD", amountLocal: 0 },
-      { code: "PROVIDER_PARTNER", label: "YellowCard partner fee", amount: 0.96, currency: "USD", amountLocal: 1456.8 },
-      { code: "VIXA_DEPOSIT", label: "VIXA deposit fee", amount: 0.94108661, currency: "USDT", amountLocal: 1428.12 },
+      { code: "VIXA_FEE", label: "VIXA fee", amount: 0.96, currency: "USD", amountLocal: 1456.8 },
     ],
-    totalFeesLocal: 3613.32,
-    youReceive: 93.16757406,
+    totalFeesLocal: 2185.2,
+    youReceive: 94.10866067,
     coin: "USDT",
   },
 };
@@ -54,7 +53,7 @@ check("03:15 UTC is 04:15 Lagos", /^04:15/.test(lagosTime("2026-12-17T03:15:00")
 const card = buildDepositQuoteText(quote);
 check("exact simple layout",
   card ===
-    "💱 *Deposit Quote*\n\nYou pay: ₦145,000\nYou'll receive: 93.16757406 USDT\nFee: 0.94108661 USDT\nRate: 1 USDT ≈ ₦1,518" +
+    "💱 *Deposit Quote*\n\nYou pay: ₦145,000\nYou'll receive: 94.10866067 USDT\nFee: 0.96 USD (₦1,456.80)\nRate: 1 USDT ≈ ₦1,518" +
       `\n\n⏳ Quote valid until: ${lagosTime("2026-12-17T03:15:00")} (Lagos time)`,
   card);
 check("valid until is 04:15 Lagos", /valid until: 04:15/i.test(card), card);
@@ -62,10 +61,23 @@ check("YellowCard fees hidden", !/YellowCard|partner|network fee|service fee/i.t
 check("no fee total", !/total/i.test(card), card);
 check("no bank details", !/bank|account|reference/i.test(card), card);
 
-// Fee is the VIXA fee only: by code, else vixaFee.
-check("fee by code", JSON.stringify(vixaFee(quote)) === '{"amount":0.94108661,"currency":"USDT"}', vixaFee(quote));
+// Fee is the VIXA fee only (API 2.2.2: the VIXA_FEE line, in USD with naira).
+check("fee by VIXA_FEE code", JSON.stringify(vixaFee(quote)) === '{"amount":0.96,"currency":"USD","amountLocal":1456.8}', vixaFee(quote));
+check("vixaFee 0 is never shown as the fee", !/Fee: 0 /.test(card), card);
+const noVixaLine = { ...quote, feeBreakdown: { ...quote.feeBreakdown, fees: quote.feeBreakdown.fees.filter((f) => f.code !== "VIXA_FEE") } };
+check("no VIXA line and vixaFee 0 → no Fee line", !/Fee:/.test(buildDepositQuoteText(noVixaLine)), buildDepositQuoteText(noVixaLine));
+// 2.2.1 shape (still possible on prod until 2.2.2 ships): VIXA_DEPOSIT in the coin.
+const v221 = {
+  coin: "USDT", vixaFee: 0.94108661,
+  feeBreakdown: { fees: [
+    { code: "PROVIDER_PARTNER", label: "YellowCard partner fee", amount: 0.96, currency: "USD", amountLocal: 1456.8 },
+    { code: "VIXA_DEPOSIT", label: "VIXA deposit fee", amount: 0.94108661, currency: "USDT", amountLocal: 1428.12 },
+  ] },
+};
+check("2.2.1: VIXA_DEPOSIT still read", JSON.stringify(vixaFee(v221)) === '{"amount":0.94108661,"currency":"USDT","amountLocal":1428.12}', vixaFee(v221));
+check("2.2.1: card line", buildDepositQuoteText(v221).includes("Fee: 0.94108661 USDT (₦1,428.12)"), buildDepositQuoteText(v221));
 const noCode = { coin: "USDT", vixaFee: 0.5, feeBreakdown: { fees: [{ code: "PROVIDER_SERVICE", amount: 0.48, currency: "USD" }] } };
-check("fee falls back to vixaFee", JSON.stringify(vixaFee(noCode)) === '{"amount":0.5,"currency":"USDT"}', vixaFee(noCode));
+check("fee falls back to vixaFee above 0", JSON.stringify(vixaFee(noCode)) === '{"amount":0.5,"currency":"USDT","amountLocal":null}', vixaFee(noCode));
 check("no fee → no Fee line", !/Fee:/.test(buildDepositQuoteText({ amountToPayLocal: 1, coin: "USDT" })), "");
 
 // Missing pieces drop their lines instead of printing "undefined".

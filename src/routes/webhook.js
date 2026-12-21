@@ -64,6 +64,7 @@ import {
   buildWithdrawalQuoteText,
   isQuoteExpiredError,
   isWithdrawalQuoteStale,
+  withdrawalFeeLines,
 } from "../utils/withdrawalQuote.js";
 import { isQuoteStale, QUOTE_REFRESHED_PREFIX } from "../utils/quoteExpiry.js";
 import { confirmPayment } from "../services/confirmPayment.service.js";
@@ -5467,7 +5468,7 @@ function buildReceiveAddressText(w = {}) {
 /**
  * Success message for POST /withdrawal/execute. Response `data`:
  *   { withdrawalId, refId, status, coin, network, amountToBank, networkFee,
- *     vixaFee, heldAmount }
+ *     vixaFee, providerFee, heldAmount }
  * Bank details aren't in the response, so they come from the session.
  * Any field that's missing drops its line instead of printing "undefined".
  */
@@ -5478,11 +5479,8 @@ function buildWithdrawalSubmittedText(r = {}, bank = {}) {
 
   if (has(r?.heldAmount)) lines.push(`Amount: ${r.heldAmount} ${coin}`.trim());
 
-  const fees = [r?.vixaFee, r?.networkFee].filter(has).map(Number);
-  if (fees.length) {
-    const totalFees = Number(fees.reduce((a, b) => a + b, 0).toFixed(8));
-    lines.push(`Fees: ${totalFees} ${coin}`.trim());
-  }
+  // Same fee lines as the quote, payout fee included (API 2.2.2).
+  lines.push(...withdrawalFeeLines(r || {}, coin));
 
   if (has(bank.accountName)) lines.push(`To: ${bank.accountName}`);
   if (has(bank.bankName)) lines.push(`Bank: ${bank.bankName}`);

@@ -53,14 +53,32 @@ export function youReceive(d = {}) {
 }
 
 /**
- * The VIXA fee only, as { amount, currency }. Read from feeBreakdown.fees by
- * its code (VIXA_DEPOSIT), else from vixaFee in the coin. null when absent.
+ * The VIXA fee only, as { amount, currency, amountLocal }, or null.
+ *
+ * API 2.2.2: the VIXA fee is the feeBreakdown line coded VIXA_FEE (in USD,
+ * with amountLocal in naira; YellowCard collects it for VIXA). Before 2.2.2
+ * that line was PROVIDER_PARTNER and a separate VIXA_DEPOSIT line carried
+ * VIXA's own fee in the coin. VIXA_DEPOSIT is now sent only if that fee is
+ * set above 0, and the top-level vixaFee is 0, so a zero is never shown as
+ * the fee.
  */
 export function vixaFee(d = {}) {
   const fees = Array.isArray(d.feeBreakdown?.fees) ? d.feeBreakdown.fees : [];
-  const f = fees.find((x) => String(x?.code || "").toUpperCase() === "VIXA_DEPOSIT");
-  if (f && has(f.amount)) return { amount: f.amount, currency: f.currency || d.coin || "" };
-  if (has(d.vixaFee)) return { amount: d.vixaFee, currency: d.coin || d.feeBreakdown?.coin || "" };
+  const byCode = (code) => fees.find((x) => String(x?.code || "").toUpperCase() === code);
+  const positive = (v) => has(v) && Number(v) > 0;
+  const coin = d.coin || d.feeBreakdown?.coin || "";
+
+  for (const code of ["VIXA_FEE", "VIXA_DEPOSIT"]) {
+    const f = byCode(code);
+    if (f && positive(f.amount)) {
+      return {
+        amount: f.amount,
+        currency: f.currency || coin,
+        amountLocal: has(f.amountLocal) ? f.amountLocal : null,
+      };
+    }
+  }
+  if (positive(d.vixaFee)) return { amount: d.vixaFee, currency: coin, amountLocal: null };
   return null;
 }
 
@@ -71,7 +89,7 @@ export function vixaFee(d = {}) {
  *
  *   You pay: ₦145,000
  *   You'll receive: 93.16757406 USDT
- *   Fee: 0.94108661 USDT
+ *   Fee: 0.96 USD (₦1,456.80)
  *   Rate: 1 USDT ≈ ₦1,518
  *
  *   ⏳ Quote valid until: 04:15 am (Lagos time)
@@ -91,7 +109,10 @@ export function buildDepositQuoteText(d = {}) {
   if (has(receive)) lines.push(`You'll receive: ${coinAmount(receive)} ${coin}`.trim());
 
   const fee = vixaFee(d);
-  if (fee) lines.push(`Fee: ${coinAmount(fee.amount)} ${fee.currency}`.trim());
+  if (fee) {
+    const local = fee.amountLocal !== null ? ` (${naira(fee.amountLocal, { fixed: true })})` : "";
+    lines.push(`Fee: ${coinAmount(fee.amount)} ${fee.currency}`.trim() + local);
+  }
 
   if (Number(d.quotedUnitPrice) > 0 && coin) {
     const rate = Number(d.quotedUnitPrice).toLocaleString("en-US", { maximumFractionDigits: 0 });
