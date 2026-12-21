@@ -7,23 +7,47 @@ import { isQuoteExpiredError, isQuoteStale } from "./quoteExpiry.js";
  *     shortfall, usdtEquivalent, swapRate, networkFee, vixaFee, providerFee,
  *     providerFeeLocal, totalFees, finalUsdtAmount, rate, estimatedFiat,
  *     fiatCurrency, quoteExpiresAt }
- * Older field names (totalDebit, expiresAt) are still read. Any missing field
- * drops its line instead of printing "undefined".
+ *
+ * Same simple layout as the deposit quote (product decision):
+ *
+ *   📊 *Withdrawal Quote*
+ *
+ *   You send: 2 USDT
+ *   You'll receive: ≈ ₦2,758.40
+ *   Fee: 0.02 USDT
+ *   Rate: 1 USDT ≈ ₦1,477
+ *   Network: Polygon (POS)
+ *
+ *   ⏳ Quote valid until: 01:17 pm (Lagos time)
+ *
+ * "Fee" is the VIXA fee only. The network fee, YellowCard's payout fee and
+ * the fee total are left out for now; the response still carries them, and
+ * "You'll receive" (estimatedFiat) is already after every fee. Older field
+ * names (totalDebit, expiresAt) are still read. Missing fields drop their
+ * line instead of printing "undefined".
  */
 export function buildWithdrawalQuoteText(q = {}, { network, ask = true } = {}) {
   const has = (v) => v !== undefined && v !== null && v !== "";
   const coin = q.coin || "";
   const fiat = q.fiatCurrency || "";
-  const money = (v) =>
-    Number(v).toLocaleString("en-NG", { maximumFractionDigits: 2 });
-  const fiatAmount = (v) =>
-    fiat === "NGN" ? `₦${money(v)}` : `${money(v)} ${fiat}`.trim();
   // toFixed(8) trims float noise (0.016 + 0.025564 = 0.041564000000000005).
   const crypto = (v) => Number(Number(v).toFixed(8));
 
   const lines = [];
-  const withdrawing = has(q.coinAmount) ? q.coinAmount : q.totalDebit;
-  if (has(withdrawing)) lines.push(`Withdrawing: ${crypto(withdrawing)} ${coin}`.trim());
+  const sending = has(q.coinAmount) ? q.coinAmount : q.totalDebit;
+  if (has(sending)) lines.push(`You send: ${crypto(sending)} ${coin}`.trim());
+
+  if (has(q.estimatedFiat)) lines.push(`You'll receive: ≈ ${fiatMoney(q.estimatedFiat, fiat)}`);
+
+  // A coin swapped to USDT first is charged its fees in USDT.
+  const feeCoin =
+    coin && coin.toUpperCase() !== "USDT" && has(q.usdtEquivalent) ? "USDT" : coin;
+  const fee = withdrawalFeeLine(q, feeCoin);
+  if (fee) lines.push(fee);
+
+  if (Number(q.rate) > 0 && coin) {
+    lines.push(`Rate: 1 ${coin} ≈ ${fiatMoney(q.rate, fiat, { whole: true })}`);
+  }
 
   const chain = q.chain || network;
   if (chain) lines.push(`Network: ${chainLabel(chain)}`);
@@ -31,30 +55,6 @@ export function buildWithdrawalQuoteText(q = {}, { network, ask = true } = {}) {
   // Coin + chain with no custody wallet: the backend swaps to USDT first.
   if (coin && coin.toUpperCase() !== "USDT" && has(q.usdtEquivalent)) {
     lines.push(`Swapped to: ≈ ${crypto(q.usdtEquivalent)} USDT`);
-  }
-
-  // A coin swapped to USDT first is charged its fees in USDT.
-  const feeCoin =
-    coin && coin.toUpperCase() !== "USDT" && has(q.usdtEquivalent) ? "USDT" : coin;
-  lines.push(...withdrawalFeeLines(q, feeCoin));
-
-  if (has(q.estimatedFiat))
-    lines.push(`You'll receive: ≈ ${money(q.estimatedFiat)} ${fiat}`.trim());
-  if (has(q.rate) && coin) lines.push(`Rate: 1 ${coin} = ${fiatAmount(q.rate)}`);
-
-  const expiresAt = q.quoteExpiresAt || q.expiresAt;
-  if (has(expiresAt)) {
-    const expiry = new Date(expiresAt);
-    if (!isNaN(expiry)) {
-      lines.push(
-        `Expires: ${expiry.toLocaleTimeString("en-NG", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-          timeZone: "Africa/Lagos",
-        })}`,
-      );
-    }
   }
 
   if (q.hasEnoughBalance === false) {
@@ -68,48 +68,49 @@ export function buildWithdrawalQuoteText(q = {}, { network, ask = true } = {}) {
 
   if (!lines.length) lines.push("Your quote is ready.");
 
-  const tail = ask ? "\n\nDo you want to proceed?" : "";
-  return `📊 *Withdrawal Quote*\n\n${lines.join("\n")}${tail}`;
+  let text = `📊 *Withdrawal Quote*\n\n${lines.join("\n")}`;
+
+  const expiresAt = q.quoteExpiresAt || q.expiresAt;
+  if (has(expiresAt)) {
+    const expiry = new Date(expiresAt);
+    if (!isNaN(expiry)) {
+      const until = expiry.toLocaleTimeString("en-NG", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+        timeZone: "Africa/Lagos",
+      });
+      text += `\n\n⏳ Quote valid until: ${until} (Lagos time)`;
+    }
+  }
+
+  return ask ? `${text}\n\nDo you want to proceed?` : text;
 }
 
 /**
- * One line per fee, then the total (API 2.2.2):
- *   Network fee: 0.025322 USDT
- *   VIXA fee: 0.03228115 USDT
- *   YellowCard payout fee: 0.07 USDT (₦103.81)
- *   Total fees: 0.12760315 USDT
- * Used by the quote and by the "Withdrawal Submitted" receipt, so the two
- * always match. totalFees is the backend's own figure; only when it is
- * missing (the execute response) are the lines added up. Missing fees drop
- * their line; the total is shown when there is more than one fee or only a
- * total.
+ * ₦2,758.40 for naira (two decimals), "1,234.5 GHS" for other currencies.
+ * `whole`: rounded to a whole number (for the rate), as on the deposit card.
  */
-export function withdrawalFeeLines(r = {}, feeCoin = "") {
-  const has = (v) => v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v));
-  const crypto = (v) => Number(Number(v).toFixed(8));
-  const amount = (v) => `${crypto(v)} ${feeCoin}`.trim();
+function fiatMoney(v, fiat, { whole = false } = {}) {
+  const n = Number(v);
+  const fmt = whole
+    ? { maximumFractionDigits: 0 }
+    : fiat === "NGN"
+      ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+      : { maximumFractionDigits: 2 };
+  const amount = n.toLocaleString("en-US", fmt);
+  return fiat === "NGN" ? `₦${amount}` : `${amount} ${fiat}`.trim();
+}
 
-  const parts = [];
-  if (has(r.networkFee)) parts.push(["Network fee", r.networkFee]);
-  if (has(r.vixaFee)) parts.push(["VIXA fee", r.vixaFee]);
-  if (has(r.providerFee)) parts.push(["YellowCard payout fee", r.providerFee]);
-
-  const lines = parts.map(([label, v]) => {
-    const local =
-      label === "YellowCard payout fee" && has(r.providerFeeLocal)
-        ? ` (₦${Number(r.providerFeeLocal).toLocaleString("en-NG", {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          })})`
-        : "";
-    return `${label}: ${amount(v)}${local}`;
-  });
-
-  const total = has(r.totalFees)
-    ? Number(r.totalFees)
-    : parts.reduce((sum, [, v]) => sum + Number(v), 0);
-  if (has(r.totalFees) ? true : parts.length > 1) lines.push(`Total fees: ${amount(total)}`);
-  return lines;
+/**
+ * "Fee: 0.02 USDT": the VIXA fee only, for the quote and the "Withdrawal
+ * Submitted" receipt, so the two always match. null when there is no VIXA
+ * fee above 0.
+ */
+export function withdrawalFeeLine(r = {}, feeCoin = "") {
+  const v = Number(r?.vixaFee);
+  if (r?.vixaFee === null || r?.vixaFee === undefined || r?.vixaFee === "" || !(v > 0)) return null;
+  return `Fee: ${Number(v.toFixed(8))} ${feeCoin}`.trim();
 }
 
 export { isQuoteExpiredError };

@@ -64,7 +64,7 @@ import {
   buildWithdrawalQuoteText,
   isQuoteExpiredError,
   isWithdrawalQuoteStale,
-  withdrawalFeeLines,
+  withdrawalFeeLine,
 } from "../utils/withdrawalQuote.js";
 import { isQuoteStale, QUOTE_REFRESHED_PREFIX } from "../utils/quoteExpiry.js";
 import { confirmPayment } from "../services/confirmPayment.service.js";
@@ -5479,8 +5479,9 @@ function buildWithdrawalSubmittedText(r = {}, bank = {}) {
 
   if (has(r?.heldAmount)) lines.push(`Amount: ${r.heldAmount} ${coin}`.trim());
 
-  // Same fee lines as the quote, payout fee included (API 2.2.2).
-  lines.push(...withdrawalFeeLines(r || {}, coin));
+  // Same fee line as the quote: the VIXA fee only.
+  const fee = withdrawalFeeLine(r || {}, coin);
+  if (fee) lines.push(fee);
 
   if (has(bank.accountName)) lines.push(`To: ${bank.accountName}`);
   if (has(bank.bankName)) lines.push(`Bank: ${bank.bankName}`);
