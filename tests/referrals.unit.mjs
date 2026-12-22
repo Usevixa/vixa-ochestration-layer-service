@@ -427,11 +427,59 @@ await test("code step (from the menu): a sentence goes to the normal router", as
   assert(!(await data(phone)).referrals, "step not cleared");
 });
 
-await test("amount step: a sentence goes to the normal router", async () => {
+await test("amount step: a question goes to the normal router, step kept", async () => {
   const r = recorder();
   const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });
   assert((await type(phone, "how does this work", r)) === false, "sentence swallowed");
-  assert(!(await data(phone)).referrals, "step not cleared");
+  assert((await data(phone)).referrals?.step === "ENTER_AMOUNT", "step cleared: the next amount would be lost");
+  // The amount typed next still lands in the cash-out.
+  assert(await type(phone, "11", r), "amount after a question not taken");
+  assert((await data(phone)).withdraw?.referralCashout?.amountUsd === 11, JSON.stringify((await data(phone)).withdraw));
+});
+
+await test("amount step: an amount inside a sentence is used", async () => {
+  for (const t of ["I want 11", "11 please", "eleven", "eleven dollars"]) {
+    const r = recorder();
+    const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });
+    assert(await type(phone, t, r), `"${t}" not answered`);
+    assert((await data(phone)).withdraw?.referralCashout?.amountUsd === 11, `"${t}" → ${JSON.stringify(r.sent())}`);
+  }
+});
+
+await test("amount step: 'withdraw 11' / 'cash out 11' is the referral amount", async () => {
+  for (const t of ["withdraw 11", "cash out $11 please", "I want to withdraw 11"]) {
+    const r = recorder();
+    const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });
+    assert(await type(phone, t, r), `"${t}" not answered`);
+    assert((await data(phone)).withdraw?.referralCashout?.amountUsd === 11, `"${t}" → ${JSON.stringify(r.sent())}`);
+  }
+});
+
+await test("amount step: bare 'withdraw' or another flow with an amount still leaves", async () => {
+  for (const t of ["withdraw", "cash out", "deposit 5000", "swap 11"]) {
+    const r = recorder();
+    const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });
+    assert((await type(phone, t, r)) === false, `"${t}" swallowed`);
+    assert(!(await data(phone)).referrals, `"${t}": step not cleared`);
+    assert(!(await data(phone)).withdraw?.referralCashout, `"${t}" started a cash-out`);
+  }
+});
+
+await test("normal withdrawal: 'withdraw 11' with no referral step is untouched", async () => {
+  const r = recorder();
+  const phone = await newUser();
+  assert((await type(phone, "withdraw 11", r)) === false, "claimed outside the referral step");
+  const phone2 = await newUser({ withdraw: { step: "ENTER_AMOUNT", coin: "USDT" } });
+  assert((await type(phone2, "withdraw 11", r)) === false, "claimed during a normal withdrawal");
+  assert(r.calls.length === 0, "sent something");
+});
+
+await test("amount step: two amounts → asked for one, step kept", async () => {
+  const r = recorder();
+  const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });
+  assert(await type(phone, "11 or 12", r), "not answered");
+  assert(/type an amount/.test(r.sent().at(-1)), JSON.stringify(r.sent()));
+  assert((await data(phone)).referrals?.step === "ENTER_AMOUNT", "step cleared");
 });
 
 await test("step text: an error inside never blocks the reply", async () => {
