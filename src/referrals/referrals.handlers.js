@@ -57,6 +57,8 @@ import {
 } from "./referrals.service.js";
 import { isReferralRequest, startsExistingFlow } from "./referralsIntent.js";
 import { formatUsd } from "../rewards/rewards.messages.js";
+import { wordsToNumbers } from "../utils/spokenNumbers.js";
+import { scoreKeywordIntents } from "../utils/intentKeywords.js";
 
 const OUR_IDS = new Set(Object.values(REF_IDS));
 
@@ -248,6 +250,34 @@ export function parseUsd(text) {
   if (!/^\d+(\.\d+)?$/.test(cleaned)) return null;
   const n = Number(cleaned);
   return n > 0 ? n : null;
+}
+
+/**
+ * The amount in a typed reply at the amount step. A bare amount ("11",
+ * "$11", "11 usd") or a sentence holding exactly one ("I want 11",
+ * "cash out eleven dollars"). Returns the number, "many" when more than one
+ * amount is given ("11 or 12"), or null when there is none.
+ */
+export function amountInText(text) {
+  const direct = parseUsd(text);
+  if (direct !== null) return direct;
+  const words = wordsToNumbers(String(text || "")).replace(/(\d),(?=\d{3}\b)/g, "$1");
+  const nums = (words.match(/(?<![\d.-])\d+(?:\.\d+)?(?![\d.])/g) || []).map(Number).filter((n) => n > 0);
+  if (nums.length === 1) return nums[0];
+  return nums.length > 1 ? "many" : null;
+}
+
+/**
+ * At the cash-out amount step, "withdraw 11" or "cash out 11" means "cash out
+ * $11 of my referral earnings", not "start a crypto withdrawal". Only when
+ * withdraw is the one flow the words name AND there is one amount: a bare
+ * "withdraw", or "deposit 5000" / "swap 11", still leaves for that flow.
+ */
+function isWithdrawAmountAtCashout(state, raw) {
+  if (state.step !== "ENTER_AMOUNT") return false;
+  const { flows, cancel, negated } = scoreKeywordIntents(raw);
+  if (cancel || negated || flows.length !== 1 || flows[0].flow !== "WITHDRAW") return false;
+  return typeof amountInText(raw) === "number";
 }
 
 /**
@@ -544,7 +574,7 @@ export async function maybeHandleReferralStepText({ text, phone, phone_number_id
     const raw = String(text || "").trim();
     const fromSignup = !!state.fromSignup;
 
-    if (stale || startsExistingFlow(raw)) {
+    if (stale || (startsExistingFlow(raw) && !isWithdrawAmountAtCashout(state, raw))) {
       await writeState(phone, null);
       // A user at the signup question still needs the KYC form. Stale or
       // not, the existing KYC reminder (on their next return) covers them;
@@ -559,12 +589,15 @@ export async function maybeHandleReferralStepText({ text, phone, phone_number_id
         await deps.sendMainMenu(phone, phone_number_id);
         return true;
       }
-      const amount = parseUsd(raw);
+      const found = amountInText(raw);
+      const amount = typeof found === "number" ? found : null;
       const min = state.minCashoutUsd;
       if (amount === null) {
-        if (/\s/.test(raw)) {
-          // A sentence, not an amount: let the normal router answer it.
-          await writeState(phone, null);
+        if (found === null && /\s/.test(raw)) {
+          // A sentence with no amount in it (a question): let the normal
+          // router answer it, but KEEP the step. Clearing it here left the
+          // router re-prompting for an amount nobody was waiting for, so the
+          // amount typed next went to the main menu instead.
           return false;
         }
         await deps.sendWhatsApp(phone, `⚠️ Please type an amount in US dollars, like *${min ?? 10}*, or type *cancel*.`, phone_number_id);
