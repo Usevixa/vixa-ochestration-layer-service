@@ -70,7 +70,7 @@ function recorder() {
       sendWhatsApp: async (to, m) => calls.push(["send", m]),
       sendMainMenu: async () => calls.push(["menu"]),
       startFlow: async (flow) => calls.push(["flow", flow]),
-      triggerKYCFlow: async () => {
+      sendSignupKycForm: async () => {
         calls.push(["kyc"]);
         return true;
       },

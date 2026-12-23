@@ -167,7 +167,8 @@ async function showCashouts(phone, phone_number_id, deps) {
 // ── Entering a friend's code ────────────────────────────────────────
 
 /**
- * After the signup welcome, before the KYC form. Asks "Got a referral code?"
+ * After signup, before the "You're almost there" message that carries the
+ * KYC form. Asks "Got a referral code?"
  * when the programme is open. Returns true if it asked: the caller must then
  * NOT open the KYC form, because the answer opens it. Returns false (and the
  * caller opens the KYC form as before) when off, closed, slow or failing.
@@ -201,7 +202,7 @@ async function promptForCode(phone, phone_number_id, deps, fromSignup) {
 async function finishCodeStep(phone, phone_number_id, deps, fromSignup) {
   await writeState(phone, null);
   if (fromSignup) {
-    const sent = await deps.triggerKYCFlow(phone, phone_number_id);
+    const sent = await deps.sendSignupKycForm(phone, phone_number_id);
     if (!sent) await deps.sendMainMenu(phone, phone_number_id);
     return;
   }

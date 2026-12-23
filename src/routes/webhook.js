@@ -95,7 +95,6 @@ import { chainLabel } from "../utils/chainNames.js";
 import { formatBalanceLines } from "../utils/balanceText.js";
 import {
   afterKycVerified,
-  afterSignup,
   afterDepositConfirmed,
   afterUserMessage,
   handleRewardsAction,
@@ -3816,29 +3815,14 @@ async function processFlowCompletion(phone, phone_number_id, form) {
       },
     });
 
-    // 4. WELCOME + WHY KYC MATTERS
-    await sendWhatsApp(
-      phone,
-      `🎉 Welcome to VIXA, ${firstName}!\n\n` +
-        `Your account is ready and your PIN is set.\n\n` +
-        `*One last step: verify your identity (KYC)*\n\n` +
-        `Before you can deposit, withdraw, send or swap, we need to confirm your NIN, BVN and date of birth. ` +
-        `This is required by Nigerian financial regulations, and it protects your wallet from anyone trying to use your identity.\n\n` +
-        `It takes less than 2 minutes 👇`,
-      phone_number_id,
-    );
-
-    // 4b. WELCOME REWARD PASS (off unless REWARDS_ENABLED=true; never throws)
-    await afterSignup({ phone, phone_number_id, sendWhatsApp });
-
-    // 4c. "GOT A REFERRAL CODE?" (off unless REFERRALS_ENABLED=true; never
-    //     throws). When it is asked, the answer opens the KYC form instead.
+    // 4. "GOT A REFERRAL CODE?" (off unless REFERRALS_ENABLED=true; never
+    //    throws). When it is asked, the answer leads to step 5 instead.
     if (await askReferralCodeAfterSignup({ phone, phone_number_id, sendWhatsApp })) {
       return;
     }
 
-    // 5. OPEN THE KYC FORM
-    const kycSent = await triggerKYCFlow(phone, phone_number_id);
+    // 5. "YOU'RE ALMOST THERE" + the button that opens the KYC form
+    const kycSent = await sendSignupKycForm(phone, phone_number_id);
     if (!kycSent) {
       await sendMainMenu(phone, phone_number_id);
     }
@@ -6118,7 +6102,7 @@ function referralDeps() {
     sendWhatsApp,
     sendMainMenu,
     startFlow,
-    triggerKYCFlow,
+    sendSignupKycForm,
     triggerPinFlow,
     triggerBankSelectionFlow,
     sendPaginatedBanksMenu,
@@ -6383,7 +6367,35 @@ async function triggerBVNFlow(toPhone, phone_number_id) {
   console.log("triggerBVNFlow sent to", toPhone);
 }
 
-async function triggerKYCFlow(toPhone, phone_number_id) {
+/**
+ * Right after signup: the new-user copy with the button that opens the KYC
+ * form. If the form can't be sent, the copy goes out as plain text. The
+ * button has no emoji because Meta doesn't allow one there.
+ */
+async function sendSignupKycForm(phone, phone_number_id) {
+  const text =
+    "🎉 You're almost there!\n\n" +
+    "Your VIXA account is ready and your PIN is set! ✅\n\n" +
+    "🎁 Your ₦5,000 Welcome Reward Pass is activated!\n\n" +
+    "🔐 Just one more step! Verify your identity to start converting crypto and unlocking your rewards.";
+  try {
+    if (await triggerKYCFlow(phone, phone_number_id, { text, cta: "Verify My Identity" })) return true;
+  } catch (err) {
+    console.error("sendSignupKycForm failed:", err?.message);
+  }
+  await sendWhatsApp(phone, text, phone_number_id);
+  return false;
+}
+
+/** The KYC form. `text` and `cta` default to the standard reminder copy. */
+async function triggerKYCFlow(
+  toPhone,
+  phone_number_id,
+  {
+    text = "🪪 *Verify your identity*\n\nHave your NIN and BVN ready — both are 11 digits.",
+    cta = "Verify Identity",
+  } = {},
+) {
   if (!WHATSAPP_TOKEN || !phone_number_id || !KYC_FLOW_ID) {
     console.log(
       "[MOCK KYC FLOW] to:",
@@ -6401,15 +6413,13 @@ async function triggerKYCFlow(toPhone, phone_number_id) {
     type: "interactive",
     interactive: {
       type: "flow",
-      body: {
-        text: "🪪 *Verify your identity*\n\nHave your NIN and BVN ready — both are 11 digits.",
-      },
+      body: { text },
       action: {
         name: "flow",
         parameters: {
           flow_id: KYC_FLOW_ID,
           flow_token: `${toPhone}::KYC_VERIFY`,
-          flow_cta: "Verify Identity",
+          flow_cta: cta,
           flow_message_version: "3",
         },
       },
