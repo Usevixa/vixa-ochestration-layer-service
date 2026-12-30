@@ -52,8 +52,8 @@ check("format 0.010030345 → 8dp", formatCryptoAmount(0.010030345) === "0.01003
 check("format no exponent", !/e/i.test(formatCryptoAmount(1.14969219e-10)), formatCryptoAmount(1.14969219e-10));
 check("format 1200.5", formatCryptoAmount(1200.5) === "1,200.5", formatCryptoAmount(1200.5));
 
-check("label solana", chainLabel("solana") === "Solana (SPL)", chainLabel("solana"));
-check("label ethereum", chainLabel("ethereum") === "Ethereum (ERC20)", chainLabel("ethereum"));
+check("label solana", chainLabel("solana") === "Solana", chainLabel("solana"));
+check("label ethereum", chainLabel("ethereum") === "Ethereum", chainLabel("ethereum"));
 
 console.log(`\n${failed ? "some" : "all"} checks: ${failed} failed`);
 process.exit(failed ? 1 : 0);

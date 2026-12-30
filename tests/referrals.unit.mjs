@@ -474,6 +474,53 @@ await test("normal withdrawal: 'withdraw 11' with no referral step is untouched"
   assert(r.calls.length === 0, "sent something");
 });
 
+// The reported bug: a withdrawal (or an earlier cash-out) left unfinished kept
+// its step, so "3.6" was answered with "choose where you're withdrawing to".
+const LEFTOVERS = {
+  "cash-out left at the region step": { withdraw: { step: "SELECT_WITHDRAW_REGION", referralCashout: { amountUsd: 11 } } },
+  "withdrawal left at the amount step": { withdraw: { step: "ENTER_AMOUNT", coin: "USDT" } },
+  "deposit left at the amount step": { pendingDeposit: true },
+  "deposit left at its quote": { awaitingDepositQuoteConfirm: true },
+  "swap left at its amount": { swap: { step: "ENTER_AMOUNT", fromCoin: "USDT" } },
+  "send left at the address": { send: { step: "ENTER_ADDRESS" } },
+  "receive left at the coin": { receive: { step: "SELECT_COIN" } },
+};
+await test("amount step: an unfinished flow from before never takes the amount", async () => {
+  for (const [name, leftover] of Object.entries(LEFTOVERS)) {
+    for (const t of ["11", "$11"]) {
+      const r = recorder();
+      const phone = await newUser(leftover);
+      await tap(phone, REF_IDS.CASHOUT, r);
+      await tap(phone, REF_IDS.CASHOUT_OTHER, r);
+      assert(await type(phone, t, r), `${name}: "${t}" not taken`);
+      const d = await data(phone);
+      assert(d.withdraw?.referralCashout?.amountUsd === 11, `${name}: ${JSON.stringify(d.withdraw)}`);
+      assert(describeFlowState(d).step === "SELECT_WITHDRAW_REGION", `${name}: ${describeFlowState(d).flow}`);
+    }
+  }
+});
+
+await test("amount step: tapping Other amount again on the old message starts over cleanly", async () => {
+  const r = recorder();
+  const phone = await newUser();
+  await tap(phone, REF_IDS.CASHOUT, r);
+  await tap(phone, REF_IDS.CASHOUT_OTHER, r);
+  await type(phone, "11", r); // now at the region step
+  await tap(phone, REF_IDS.CASHOUT_OTHER, r); // changed their mind
+  await tap(phone, REF_IDS.CASHOUT_OTHER, r);
+  assert(await type(phone, "12", r), "second amount not taken");
+  assert((await data(phone)).withdraw?.referralCashout?.amountUsd === 12, JSON.stringify((await data(phone)).withdraw));
+});
+
+await test("code step: an unfinished flow from before never takes the code", async () => {
+  for (const [name, leftover] of Object.entries(LEFTOVERS)) {
+    const r = recorder();
+    const phone = await newUser(leftover);
+    await tap(phone, REF_IDS.ENTER_CODE, r);
+    assert(await type(phone, "ABCD12", r), `${name}: code not taken`);
+  }
+});
+
 await test("amount step: two amounts → asked for one, step kept", async () => {
   const r = recorder();
   const phone = await newUser({ referrals: { step: "ENTER_AMOUNT", availableUsd: 12.5, minCashoutUsd: 10, at: Date.now() } });

@@ -84,9 +84,9 @@
         "chains": {
           "type": "array",
           "__example__": [
-            { "id": "TRX", "title": "TRON (TRC20)", "description": "Min: 1 USDT · 20 confirmations" },
-            { "id": "ETH", "title": "Ethereum (ERC20)", "description": "Min: 10 USDT · 12 confirmations" },
-            { "id": "BSC", "title": "BNB Smart Chain (BEP20)", "description": "Min: 1 USDT · 15 confirmations" }
+            { "id": "TRX", "title": "TRON", "description": "Min: 1 USDT · 20 confirmations" },
+            { "id": "ETH", "title": "Ethereum", "description": "Min: 10 USDT · 12 confirmations" },
+            { "id": "BSC", "title": "BNB Smart Chain", "description": "Min: 1 USDT · 15 confirmations" }
           ],
           "items": {
             "type": "object",

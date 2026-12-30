@@ -22,7 +22,7 @@
 //                                   POST /referrals/cashouts instead of
 //                                   /withdrawal/execute.
 
-import { describeFlowState } from "../ai/flowState.js";
+import { clearedFlowState, describeFlowState } from "../ai/flowState.js";
 import { getSession, updateSession } from "../services/session.service.js";
 import { fetchBanks } from "../services/withdrawal.service.js";
 import { SIGNUP_CHECK_TIMEOUT_MS, STEP_TTL_MS, referralsEnabled } from "./config.js";
@@ -94,6 +94,16 @@ async function readState(phone) {
 /** Replace session.data.referrals (null clears it). */
 async function writeState(phone, next) {
   await updateSession(phone, { data: { referrals: next } });
+}
+
+/**
+ * Start a referral step the user just tapped. Drops any flow left unfinished
+ * before it: that flow's state wins in describeFlowState, so it would take
+ * the amount or code typed next ("3.6" → "choose where you're withdrawing to").
+ */
+async function startStep(phone, next) {
+  const session = await getSession(phone);
+  await updateSession(phone, { data: { ...clearedFlowState(session.data), referrals: next } });
 }
 
 function canEnterCode(sessionData) {
@@ -194,7 +204,7 @@ export async function askReferralCodeAfterSignup({ phone, phone_number_id, sendW
 }
 
 async function promptForCode(phone, phone_number_id, deps, fromSignup) {
-  await writeState(phone, { step: "ENTER_CODE", fromSignup, at: Date.now() });
+  await startStep(phone, { step: "ENTER_CODE", fromSignup, at: Date.now() });
   await deps.sendWhatsApp(phone, ENTER_CODE_PROMPT, phone_number_id);
 }
 
@@ -236,7 +246,7 @@ async function startCashout(phone, phone_number_id, deps) {
     await deps.sendWhatsApp(phone, cashoutNotAvailableMessage(s), phone_number_id);
     return;
   }
-  await writeState(phone, {
+  await startStep(phone, {
     step: "CHOOSE_AMOUNT",
     availableUsd: s.availableUsd,
     minCashoutUsd: s.minCashoutUsd,
@@ -287,7 +297,7 @@ function isWithdrawAmountAtCashout(state, raw) {
  */
 async function beginWithdrawalSteps(phone, phone_number_id, deps, amount, availableUsd) {
   const amountText = amount === null ? `${formatUsd(availableUsd)} (all)` : formatUsd(amount);
-  await writeState(phone, null);
+  await startStep(phone, null);
   await updateSession(phone, {
     data: {
       withdraw: {
@@ -490,7 +500,7 @@ export async function handleReferralAction({ actionId, phone, phone_number_id, d
           if (state.step !== "CHOOSE_AMOUNT" && state.step !== "ENTER_AMOUNT") {
             await startCashout(phone, phone_number_id, deps);
           } else {
-            await writeState(phone, { ...state, step: "ENTER_AMOUNT", at: Date.now() });
+            await startStep(phone, { ...state, step: "ENTER_AMOUNT", at: Date.now() });
             await deps.sendWhatsApp(
               phone,
               enterAmountPrompt(state.minCashoutUsd, state.availableUsd),

@@ -84,8 +84,8 @@
         "networks": {
           "type": "array",
           "__example__": [
-            { "id": "TRON", "title": "TRON (TRC20)", "description": "Available: 100.50" },
-            { "id": "SOLANA", "title": "Solana (SPL)", "description": "Available: 20" }
+            { "id": "TRON", "title": "TRON", "description": "Available: 100.50" },
+            { "id": "SOLANA", "title": "Solana", "description": "Available: 20" }
           ],
           "items": {
             "type": "object",

@@ -25,8 +25,8 @@ const amount = (v) => {
  * fetchWalletBalances(): [{ coin, balance, networks: [{ network, available }] }].
  *
  *   • USDT: 2.43933636
- *      – Polygon (POS): 1.998582
- *      – Solana (SPL): 0.44075436
+ *      – Polygon: 1.998582
+ *      – Solana: 0.44075436
  *   • SOL: 0.010030345
  *
  * A coin held on one network shows only its total. Dust is hidden, both

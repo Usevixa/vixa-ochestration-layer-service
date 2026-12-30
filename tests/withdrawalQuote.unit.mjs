@@ -16,7 +16,7 @@ const ok = buildWithdrawalQuoteText({
   quoteId: 1, coin: "USDT", chain: "solana", coinAmount: 50, totalFees: 0.5,
   estimatedFiat: 75000, fiatCurrency: "NGN", rate: 1500, hasEnoughBalance: true,
 });
-check("shows network from quote chain", /Network: Solana \(SPL\)/.test(ok), ok);
+check("shows network from quote chain", /Network: Solana/.test(ok), ok);
 check("shows you send (coinAmount)", /You send: 50 USDT/.test(ok), ok);
 check("asks to proceed", /Do you want to proceed\?/.test(ok), ok);
 check("no undefined", !/undefined/.test(ok), ok);
@@ -28,11 +28,11 @@ const short = buildWithdrawalQuoteText(
   { coin: "USDT", chain: "solana", coinAmount: 60, hasEnoughBalance: false, shortfall: 10, availableBalance: 50 },
   { ask: false },
 );
-check("shortfall line", /Not enough balance on Solana \(SPL\)\. You're short by 10 USDT\. Available: 50 USDT\./.test(short), short);
+check("shortfall line", /Not enough balance on Solana\. You're short by 10 USDT\. Available: 50 USDT\./.test(short), short);
 check("shortfall doesn't ask to proceed", !/proceed/.test(short), short);
 
 const noChain = buildWithdrawalQuoteText({ coin: "USDT", totalDebit: 5 }, { network: "polygon" });
-check("falls back to session network + old field", /Network: Polygon \(POS\)/.test(noChain) && /You send: 5 USDT/.test(noChain), noChain);
+check("falls back to session network + old field", /Network: Polygon/.test(noChain) && /You send: 5 USDT/.test(noChain), noChain);
 
 // Simple layout, VIXA fee only (product decision), from a dev quote.
 const dev = buildWithdrawalQuoteText({
@@ -42,7 +42,7 @@ const dev = buildWithdrawalQuoteText({
 });
 check("exact simple layout",
   dev ===
-    "📊 *Withdrawal Quote*\n\nYou send: 2 USDT\nYou'll receive: ≈ ₦2,758.40\nFee: 0.02 USDT\nRate: 1 USDT ≈ ₦1,477\nNetwork: Polygon (POS)" +
+    "📊 *Withdrawal Quote*\n\nYou send: 2 USDT\nYou'll receive: ≈ ₦2,758.40\nFee: 0.02 USDT\nRate: 1 USDT ≈ ₦1,477\nNetwork: Polygon" +
       "\n\n⏳ Quote valid until: 01:17 pm (Lagos time)\n\nDo you want to proceed?",
   dev);
 check("network, YellowCard and total fees hidden", !/Network fee|YellowCard|Total|payout/i.test(dev), dev);

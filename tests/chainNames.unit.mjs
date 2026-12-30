@@ -2,14 +2,14 @@
 import { chainLabel } from "../src/utils/chainNames.js";
 
 const cases = [
-  ["TRX", "TRON (TRC20)"],
-  ["trc20", "TRON (TRC20)"],
-  ["TRC-20", "TRON (TRC20)"],
-  ["ETH", "Ethereum (ERC20)"],
-  ["BSC", "BNB Smart Chain (BEP20)"],
-  ["bep_20", "BNB Smart Chain (BEP20)"],
-  ["SOL", "Solana (SPL)"],
-  ["MATIC", "Polygon (POS)"],
+  ["TRX", "TRON"],
+  ["trc20", "TRON"],
+  ["TRC-20", "TRON"],
+  ["ETH", "Ethereum"],
+  ["BSC", "BNB Smart Chain"],
+  ["bep_20", "BNB Smart Chain"],
+  ["SOL", "Solana"],
+  ["MATIC", "Polygon"],
   ["ARBI", "Arbitrum One"],
   ["BTC", "Bitcoin"],
   ["NEWCHAIN", "NEWCHAIN"], // unknown → raw code
