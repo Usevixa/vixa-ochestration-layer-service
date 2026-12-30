@@ -47,8 +47,8 @@ check("no list → null", normalizeDepositAssets({ success: false, message: "x",
 check("empty list → []", JSON.stringify(normalizeDepositAssets({ data: [] })) === "[]", normalizeDepositAssets({ data: [] }));
 
 for (const [code, want] of [
-  ["BITCOIN", "Bitcoin"], ["ETHEREUM", "Ethereum (ERC20)"], ["POLYGON", "Polygon (POS)"],
-  ["SOLANA", "Solana (SPL)"], ["BASE", "Base"], ["TRON", "TRON (TRC20)"],
+  ["BITCOIN", "Bitcoin"], ["ETHEREUM", "Ethereum"], ["POLYGON", "Polygon"],
+  ["SOLANA", "Solana"], ["BASE", "Base"], ["TRON", "TRON"],
 ]) {
   check(`label ${code} → ${want}`, chainLabel(code) === want, chainLabel(code));
 }

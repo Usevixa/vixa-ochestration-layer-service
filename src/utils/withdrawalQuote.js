@@ -16,7 +16,7 @@ import { isQuoteExpiredError, isQuoteStale } from "./quoteExpiry.js";
  *   You'll receive: ≈ ₦2,758.40
  *   Fee: 0.02 USDT
  *   Rate: 1 USDT ≈ ₦1,477
- *   Network: Polygon (POS)
+ *   Network: Polygon
  *
  *   ⏳ Quote valid until: 01:17 pm (Lagos time)
  *

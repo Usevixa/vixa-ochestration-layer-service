@@ -12,30 +12,30 @@
  */
 const NAMES = {
   // TRON
-  TRX: "TRON (TRC20)",
-  TRON: "TRON (TRC20)",
-  TRC20: "TRON (TRC20)",
+  TRX: "TRON",
+  TRON: "TRON",
+  TRC20: "TRON",
 
   // Ethereum
-  ETH: "Ethereum (ERC20)",
-  ERC20: "Ethereum (ERC20)",
-  ETHEREUM: "Ethereum (ERC20)",
+  ETH: "Ethereum",
+  ERC20: "Ethereum",
+  ETHEREUM: "Ethereum",
 
   // BNB Smart Chain
-  BSC: "BNB Smart Chain (BEP20)",
-  BEP20: "BNB Smart Chain (BEP20)",
-  BNB: "BNB Smart Chain (BEP20)",
-  BNBSMARTCHAIN: "BNB Smart Chain (BEP20)",
+  BSC: "BNB Smart Chain",
+  BEP20: "BNB Smart Chain",
+  BNB: "BNB Smart Chain",
+  BNBSMARTCHAIN: "BNB Smart Chain",
 
   // Solana
-  SOL: "Solana (SPL)",
-  SOLANA: "Solana (SPL)",
-  SPL: "Solana (SPL)",
+  SOL: "Solana",
+  SOLANA: "Solana",
+  SPL: "Solana",
 
   // Polygon
-  MATIC: "Polygon (POS)",
-  POLYGON: "Polygon (POS)",
-  POL: "Polygon (POS)",
+  MATIC: "Polygon",
+  POLYGON: "Polygon",
+  POL: "Polygon",
 
   // Ethereum L2s
   ARBI: "Arbitrum One",

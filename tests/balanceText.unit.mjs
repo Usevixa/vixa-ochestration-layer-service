@@ -16,8 +16,8 @@ const live = [
 const want = [
   "• SOL: 0.010030345",
   "• USDT: 2.43933636",
-  "   – Polygon (POS): 1.998582",
-  "   – Solana (SPL): 0.44075436",
+  "   – Polygon: 1.998582",
+  "   – Solana: 0.44075436",
 ].join("\n");
 
 let failed = 0;
